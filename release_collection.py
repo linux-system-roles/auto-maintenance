@@ -578,17 +578,28 @@ def conv_md2rest(changelog_md_path, changelog_rest_path):
         f.write(rval)
     # Verify the converted reST
     try:
-        from rst2html import rst2html
+        from docutils.core import publish_string
+        import io
 
         with open(changelog_rest_path, "r") as f:
             rst_text = f.read()
-        html, warning = rst2html(rst_text, report_level=3)
+        warning_stream = io.StringIO()
+        publish_string(
+            rst_text,
+            writer_name="html",
+            settings_overrides={
+                "report_level": 3,
+                "warning_stream": warning_stream,
+                "exit_status_level": 5,
+            },
+        )
+        warning = warning_stream.getvalue()
         if len(warning) > 0:
             raise Exception(
                 "Converted CHANGELOG.rst has a problem as html - {}".format(warning)
             )
     except (IOError, ImportError):
-        logging.warning("Failed to import rst2html module")
+        logging.warning("Failed to import docutils module")
         pass
 
 

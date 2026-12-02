@@ -44,6 +44,10 @@ except ImportError:
 DEFAULT_GIT_SITE = "https://github.com"
 DEFAULT_GIT_ORG = "linux-system-roles"
 CHANGELOG_HEADER = "Changelog\n=========\n\n"
+# the file which holds the plugin ownership state of the collections
+# converted into the destination tree - see lsr_role2collection.py
+# _save_plugin_ownership
+PLUGIN_OWNERSHIP_STATE_FILENAME = ".lsr_role2collection_state.json"
 
 if HAVE_MARKDOWN:
 
@@ -617,6 +621,62 @@ def convert_md2rst(coll_dir):
         )
 
 
+def remove_plugin_ownership_state(args, galaxy):
+    """Remove the plugin ownership state of the collection from the
+    state file of the destination tree - see lsr_role2collection.py
+    _save_plugin_ownership - when --force removes the collection
+    directory: the records of the collection describe the plugin files
+    which were removed with it, and they are retained until their files
+    are reconciled - see lsr_role2collection.py _load_plugin_ownership
+    - so they would keep rejecting the plugins which the new build of
+    the collection ships with the same names.  Only the entry of this
+    collection is removed - the entries of the other collections of the
+    state file are left unchanged - and the updated state is saved back
+    to the file, in the format of lsr_role2collection.py."""
+    state_path = os.path.join(args.dest_path, PLUGIN_OWNERSHIP_STATE_FILENAME)
+    try:
+        with open(state_path) as state_file:
+            state = json.load(state_file)
+    except (OSError, ValueError):
+        # no state file, or an unusable one - nothing to remove
+        return
+    if not isinstance(state, dict):
+        return
+    fqcn = "{}.{}".format(galaxy["namespace"], galaxy["name"])
+    if state.pop(fqcn, None) is None:
+        # no entry of this collection in the state - nothing to remove
+        return
+    tmp_path = "{}.{}.tmp".format(state_path, os.getpid())
+    try:
+        # the state is written to a temporary file in the same
+        # directory, which is renamed over the state file: the rename
+        # is atomic, so the state file is replaced as a whole or not at
+        # all - a failed or interrupted save leaves the previous,
+        # usable state file in place, never a partial or unusable one -
+        # see _save_plugin_ownership of lsr_role2collection.py
+        with open(tmp_path, "w") as state_file:
+            state_file.write(json.dumps(state, indent=2, sort_keys=True) + "\n")
+        os.replace(tmp_path, state_path)
+    except OSError as ex:
+        # a failed save is an error of the run, not a warning: the
+        # stale records would keep rejecting the plugins of the new
+        # build of the collection - so the failure is surfaced, and the
+        # last usable state file is preserved
+        logging.error(
+            "Could not save the plugin ownership state {}: {}".format(state_path, ex)
+        )
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    logging.info(
+        "Removed the plugin ownership state of the collection {} from {}".format(
+            fqcn, state_path
+        )
+    )
+
+
 def update_collection(args, galaxy, coll_rel):
     """
     Update refs in collection_release.yml.
@@ -629,16 +689,25 @@ def update_collection(args, galaxy, coll_rel):
     coll_dir = os.path.join(
         args.dest_path, "ansible_collections", galaxy["namespace"], galaxy["name"]
     )
-    if os.path.isdir(coll_dir):
-        if args.keep:
-            pass  # do nothing - keep whatever is there
-        elif args.force:
+    if args.keep:
+        pass  # do nothing - keep whatever is there
+    elif args.force:
+        if os.path.isdir(coll_dir):
             shutil.rmtree(coll_dir)
-        else:
-            raise Exception(
-                "collection dest_path {} already exists - remove it, use --force "
-                "to remove, or use --keep".format(coll_dir)
-            )
+        # the plugin ownership records of the removed collection must
+        # not outlive it - they would keep rejecting the plugins of
+        # the new build with the same names - the records are cleared
+        # whenever the collection is rebuilt with --force, also when
+        # its directory is already absent: a build which failed after
+        # the records were saved, or a tree which was removed by hand,
+        # leaves them behind.  --keep keeps them - it keeps whatever
+        # is there
+        remove_plugin_ownership_state(args, galaxy)
+    elif os.path.isdir(coll_dir):
+        raise Exception(
+            "collection dest_path {} already exists - remove it, use --force "
+            "to remove, or use --keep".format(coll_dir)
+        )
     os.makedirs(coll_dir, exist_ok=True)
     collection_readme = os.path.join("lsr_role2collection", "collection_readme.md")
     if not args.skip_changelog:

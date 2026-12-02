@@ -24,14 +24,17 @@
 #   Converted collections are placed in COLLECTION_DEST_PATH/ansible_collections/COLLECTION_NAMESPACE/COLLECTION_NAME
 
 import argparse
+import ast
 import errno
 import fnmatch
+import io
 import logging
 import os
 import re
 import subprocess
 import sys
 import textwrap
+import tokenize
 
 from pathlib import Path
 from ruamel.yaml import YAML
@@ -74,6 +77,85 @@ TASK_LIST_KWS = [
     "rescue",
     "tasks",
 ]
+
+# The Ansible keywords which can be the keys of a task, other than the
+# action (module) key - e.g. name, when, register - see
+# https://docs.ansible.com/ansible/latest/reference_appendices/playbooks_keywords.html
+# A module with the same name as a keyword (e.g. library/name.py) cannot be
+# called with its bare name in a task anyway - the key would be parsed as
+# the keyword, not as the action - so such module names are not eligible
+# for the FQCN qualification of the task action keys.  The legacy with_*
+# loop keywords (with_items, with_fileglob, etc.) are handled by the
+# prefix match in is_task_keyword.
+TASK_KEYWORDS = {
+    "action",
+    "always",
+    "any_errors_fatal",
+    "args",
+    "async",
+    "become",
+    "become_exe",
+    "become_flags",
+    "become_method",
+    "become_user",
+    "block",
+    "changed_when",
+    "check_mode",
+    "collections",
+    "connection",
+    "debugger",
+    "delay",
+    "delegate_facts",
+    "delegate_to",
+    "diff",
+    "environment",
+    "failed_when",
+    "force_handlers",
+    "gather_facts",
+    "handlers",
+    "hosts",
+    "ignore_errors",
+    "ignore_unreachable",
+    "import_playbook",
+    "listen",
+    "local_action",
+    "loop",
+    "loop_control",
+    "max_fail_percentage",
+    "module_defaults",
+    "name",
+    "no_log",
+    "notify",
+    "order",
+    "poll",
+    "port",
+    "post_tasks",
+    "pre_tasks",
+    "remote_user",
+    "rescue",
+    "retries",
+    "roles",
+    "run_once",
+    "serial",
+    "strategy",
+    "tags",
+    "tasks",
+    "throttle",
+    "timeout",
+    "until",
+    "vars",
+    "vars_files",
+    "vars_prompt",
+    "when",
+}
+
+
+def is_task_keyword(key):
+    """Return True if the given task key is an Ansible keyword (e.g. name,
+    when) or a legacy with_* loop keyword, rather than the task action
+    (module) key"""
+    return key in TASK_KEYWORDS or key.startswith("with_")
+
 
 EXTRA_SCRIPT = "lsr_role2coll_extra_script"
 
@@ -247,15 +329,59 @@ class LSRFileTransformerBase(object):
 
 
 def get_role_modules(role_path):
-    """get the modules from the role
+    """get the modules and the standalone action plugins of the role -
+    the plugins of action_plugins/ are copied to plugins/action/ of the
+    collection, and a task which uses one of them by its bare name - with
+    no matching library module - must be FQCN-qualified too
     returns a set() of module names"""
     role_modules = set()
-    library_path = Path(os.path.join(role_path, "library"))
-    if library_path.is_dir():
-        for mod_file in library_path.iterdir():
-            if mod_file.is_file() and mod_file.stem != "__init__":
-                role_modules.add(mod_file.stem)
+    # library modules and standalone action plugins are both task action
+    # keys of the role, copied to the collection plugins
+    for plugin_dir in ("library", "action_plugins"):
+        plugin_path = Path(os.path.join(role_path, plugin_dir))
+        if plugin_path.is_dir():
+            for mod_file in plugin_path.iterdir():
+                if mod_file.is_file() and mod_file.stem != "__init__":
+                    if plugin_dir == "action_plugins" and mod_file.suffix != ".py":
+                        # only a standalone Python plugin of action_plugins/
+                        # is an action key - not a data or documentation
+                        # file, which may sit in the dir; the library
+                        # discovery keeps its own suffix rules
+                        continue
+                    role_modules.add(mod_file.stem)
     return role_modules
+
+
+def get_fqcn_role_modules(src_path, subrole_path=None):
+    """get the modules which are eligible for the FQCN qualification of
+    the task action keys of the tasks being converted - the modules
+    which are guaranteed to be the source of a bare action name at the
+    runtime of the legacy role.
+
+    The converter policy: an optional sub-role - a sub-directory of the
+    roles/ dir of the role at src_path - may never load, so a bare action
+    name in the tasks of the main role - which may resolve to an Ansible
+    builtin there - must not be qualified to the plugin of a sub-role
+    which may never have been the source of the name.  The tasks of a
+    sub-role, on the other hand, run only from within the main role, so
+    both its own modules and those of the main role are on its module
+    path.  subrole_path is None for the tasks of the main role - the
+    modules of the role at src_path only, excluding those of its
+    sub-roles; subrole_path is the sub-role of the tasks being converted
+    - the modules of that sub-role and those of the main role.
+
+    The returned set includes the modules whose names are Ansible task
+    keywords (e.g. library/name.py): such a module cannot be called with
+    its bare name as a direct task key - the key would be parsed as the
+    keyword, not as the action - so a keyword-named module is excluded
+    only when the direct task keys are checked, in task_cb, while it
+    remains eligible for the qualification through the value of the
+    `action` or `local_action` task keyword, where the first word of the
+    value IS the module reference - see qualify_action_module
+    returns a set() of module names"""
+    if subrole_path is None:
+        return get_role_modules(src_path)
+    return get_role_modules(subrole_path) | get_role_modules(src_path)
 
 
 class LSRTransformer(object):
@@ -394,11 +520,58 @@ DO_NOT_COPY = (
 ALL_DIRS = ROLE_DIRS + PLUGINS + TESTS + DOCS + DO_NOT_COPY
 EXCLUDE_FROM_COPY = (".git", "plans", "vendor")
 
+# Matches an `import` statement - the module paths, with their optional
+# ` as alias` parts, separated by commas - the clause list is captured
+# as a whole, including the backslash line continuations, so that each
+# clause is resolved independently by import_replace - a clause which is
+# not an ansible.module_utils module path - e.g. the `os` of
+# `import os, ansible.module_utils.util0 as util` - is left unchanged.
+# The trailing comment of the statement is captured separately: it is
+# not part of the clause list.  The `import` keyword of a from-import
+# matches too - its clause list holds names, not dotted module paths,
+# which never start with ansible.module_utils., so the statement is
+# left unchanged by import_replace - see rewrite_plugin_imports
 IMPORT_RE = re.compile(
-    rb"(\bimport) (ansible\.module_utils\.)(\S+)(.*)(\s+#.+|.*)$", flags=re.M
+    rb"(\bimport) ((?:[^\\\n#]|\\\r?\n)+)(\s*#.*)?$",
+    flags=re.M,
 )
+# An actual ` as alias` part of an import statement, as opposed to a
+# trailing comment - even one containing the word `as` - or to any other
+# text which may follow the module path on the line - see import_replace
+IMPORT_ALIAS_RE = re.compile(rb"\s*as\s+([A-Za-z_][A-Za-z0-9_]*)")
+# The import keyword - used to find the start of the import statement
+# which holds an aliased import clause, by looking for the keyword
+# before the clause on its line: the text between the keyword and the
+# clause is the clause list, which holds module paths, commas and
+# ` as alias` parts only, so the last keyword before the clause is the
+# one of its statement - see _rewrite_alias_scope
+IMPORT_KEYWORD_RE = re.compile(rb"\bimport\b")
+# Matches a dotted `from ansible.module_utils.MODULE... import ...`
+# import - a module path after ansible.module_utils is required: the
+# root-level `from ansible.module_utils import ...` imports, which have
+# no module path, are matched by ROOT_FROM_RE and rewritten by
+# root_from_replace, which resolves each name of their import list
+# against the module_utils of the role being converted - see
+# rewrite_plugin_imports
 FROM_RE = re.compile(
-    rb"(\bfrom) (ansible\.module_utils\.?)(\S+)? import (\(*(?:\n|\r\n)?)(\S+)(\s+#.+|.*)$",
+    rb"(\bfrom) (ansible\.module_utils\.)(\S+) import (\(*(?:\n|\r\n)?)(\S+)(\s+#.+|.*)$",
+    flags=re.M,
+)
+# Matches a root-level `from ansible.module_utils import ...` import (no
+# module path after ansible.module_utils) - the complete import list is
+# captured, including the parenthesized form, possibly spanning several
+# lines, the aliases, and the backslash line continuations of the bare
+# form, so that a multiline import is matched as one complete statement
+# - see root_from_replace.  The closing parenthesis of the
+# parenthesized form is located outside comments: a `#` in an import
+# list always starts a comment, which runs to the end of its line and
+# may contain a closing parenthesis - the comment is consumed as a
+# whole, so the match does not stop at a closing parenthesis inside a
+# comment, and all the imported names, including those after such a
+# comment, are captured
+ROOT_FROM_RE = re.compile(
+    rb"(\bfrom) (ansible\.module_utils) import "
+    rb"(\((?:[^)#\n]|#[^\n]*|\n)*\)|(?:[^\\\n#]|\\\r?\n)*)(\s*#.*)?$",
     flags=re.M,
 )
 
@@ -462,6 +635,65 @@ class LSRFileTransformer(LSRFileTransformerBase):
                 )
         return new_name
 
+    def qualify_module_string(self, val, rm):
+        """Return the value of an `action` or `local_action` task keyword
+        - val - with the name of the role module rm, which is its first
+        word, qualified with the collection prefix, preserving the rest
+        of the value - the module arguments; return None if the first
+        word of val is not rm."""
+        tokens = val.split(None, 1)
+        if not tokens or tokens[0] != rm:
+            return None
+        if len(tokens) > 1:
+            return self.prefix + rm + " " + tokens[1]
+        return self.prefix + rm
+
+    def qualify_action_module(self, task, rm):
+        """Qualify the name of the role module rm referenced in the value
+        of the `action` or `local_action` keyword of the task, which
+        holds the module reference, instead of a direct module key like
+        `pcp_push:`, in the forms supported by Ansible:
+          action: pcp_push src=a dest=b
+          local_action: pcp_push src=a dest=b
+          action:
+            module: pcp_push
+            src: a
+        The module name is the first word of the value, or of the value
+        of its `module` entry for the dict form; only the module name is
+        rewritten - the keyword and all the arguments are preserved.  A
+        module whose name is an Ansible task keyword is qualified here
+        too - the first word of the value is the module reference, not a
+        task key - while it is excluded from the direct-key
+        qualification in task_cb.  Return True if a value was
+        rewritten."""
+        for kw in ("action", "local_action"):
+            if kw not in task:
+                continue
+            val = task[kw]
+            if isinstance(val, dict):
+                # the dict form - deprecated, but supported: the module
+                # reference is the value of the `module` entry, whose
+                # first word is the module name and the rest are
+                # arguments - the other entries of the dict are arguments
+                # too
+                modval = val.get("module")
+                if not isinstance(modval, str):
+                    continue
+                new_val = self.qualify_module_string(modval, rm)
+                if new_val is not None:
+                    logging.debug(f"\ttask {kw} module {rm}")
+                    val["module"] = new_val
+                    return True
+            elif isinstance(val, str):
+                # the string form: the first word of the value is the
+                # module name, the rest are the arguments
+                new_val = self.qualify_module_string(val, rm)
+                if new_val is not None:
+                    logging.debug(f"\ttask {kw} module {rm}")
+                    task[kw] = new_val
+                    return True
+        return False
+
     def task_cb(self, task):
         """do something with a task item"""
         module_name = None
@@ -481,9 +713,23 @@ class LSRFileTransformer(LSRFileTransformerBase):
                 break
         if module_name is None:
             for rm in self.role_modules:
-                if rm in task:
+                # qualify only the task action key, not a task keyword or
+                # label - e.g. a sub-role module named `name` must not
+                # rename the `name:` label of a task - so the modules
+                # whose names are task keywords are excluded from this
+                # direct-key check only: their module reference in the
+                # value of `action` or `local_action` is still qualified
+                # below
+                if rm in task and not is_task_keyword(rm):
                     module_name = rm
                     role_module_name = rm
+                    break
+                # the module can also be referenced in the value of the
+                # `action` or `local_action` task keyword, in the forms
+                # supported by Ansible - the module name is qualified in
+                # place, preserving the keyword and all the arguments -
+                # see qualify_action_module
+                if self.qualify_action_module(task, rm):
                     break
         if is_include_or_import:
             new_rolename = self.convert_rolename(task[module_name]["name"])
@@ -740,13 +986,44 @@ def copy_tree_with_replace(
             lsrxfrm.run()
 
 
-def convert_tests_plugin_symlinks(tests_path, new_role, dest_path):
+def _module_utils_dest(src_module_utils, rel, dest_module_utils, new_role):
+    """Return the destination, under the collection module_utils dir
+    dest_module_utils, of the module_utils file or directory at rel - a
+    path relative to the module_utils dir src_module_utils of the role
+    being converted, whose name in the collection is new_role: a utility
+    file directly in the module_utils dir of the role is relocated to
+    the role-specific directory plugins/module_utils/NEW_ROLE, while a
+    sub-directory of module_utils - and the nested paths inside it, like
+    pkg/helper.py - is copied as it is, to
+    plugins/module_utils/pkg/helper.py, which is shared by the roles of
+    the collection.  This is the layout decision of
+    convert_role_plugins, used by the symlink target relocation - see
+    _relocated_link_target - and by the conversion of the symlinks in
+    the tests plugin directories - see convert_tests_plugin_symlinks."""
+    if len(rel.parts) == 1 and not (src_module_utils / rel).is_dir():
+        # a utility file directly in module_utils - relocated under
+        # plugins/module_utils/NEW_ROLE
+        return dest_module_utils / new_role / rel
+    # a sub-directory of module_utils, or a nested path inside it -
+    # copied as it is, shared by the roles of the collection
+    return dest_module_utils / rel
+
+
+def convert_tests_plugin_symlinks(tests_path, new_role, dest_path, src_path):
     """
     Convert symlinks in tests plugin directories to point to collection plugins.
 
     In role tests, there may be plugin directories (library, module_utils, etc.)
     containing symlinks that point back to the role's plugin directories. These
-    need to be converted to point to the collection's plugins directory.
+    need to be converted to point to the collection's plugins directory:
+    the module_utils files are laid out with the same decision as
+    convert_role_plugins - see _module_utils_dest: a utility file directly in
+    the module_utils dir of the role at src_path is under
+    plugins/module_utils/ROLE/ - the role-specific directory created by
+    convert_role_plugins for the main role as well as for the sub-roles -
+    while a sub-directory of module_utils, and the nested paths inside it,
+    is under plugins/module_utils/ as it is - and the other plugins are
+    under plugins/<plugin type>/.
     """
     if not tests_path.exists():
         return
@@ -772,12 +1049,16 @@ def convert_tests_plugin_symlinks(tests_path, new_role, dest_path):
                     src_plugin_name = dir_to_plugin(src_plugin_dir)
 
                     if src_plugin_dir == "module_utils":
-                        new_target = (
-                            dest_path
-                            / "plugins"
-                            / src_plugin_name
-                            / (new_role + "_lsr")
-                            / rel_in_plugin
+                        # the same layout decision as the copy of the
+                        # module_utils - see _module_utils_dest: a nested
+                        # path like pkg/helper.py is under the shared
+                        # plugins/module_utils/pkg/helper.py, a flat
+                        # utility file under plugins/module_utils/ROLE/
+                        new_target = _module_utils_dest(
+                            src_path / "module_utils",
+                            Path(rel_in_plugin),
+                            dest_path / "plugins" / src_plugin_name,
+                            new_role,
                         )
                     else:
                         new_target = (
@@ -798,6 +1079,1064 @@ def convert_tests_plugin_symlinks(tests_path, new_role, dest_path):
                             "leaving symlink unchanged"
                         )
                     break
+
+
+def _plugin_files_same(src, dest):
+    """Return True if src and dest are the same file or have the same
+    content: two symlinks are the same file if they point to the same
+    file; a symlink is never the same file as a regular file - in
+    particular, a regular src is copied over a symlink dest, even when
+    the symlink points at src itself, so that the collection holds a
+    regular file and not a symlink to a file outside the collection -
+    see _copy_plugin_file, which does not use this comparison for a
+    symlink src whose target is relocated: the dest link then points to
+    the relocated collection target, which resolves to the copy of the
+    target inside the collection, not to the source file the src link
+    resolves to, so the dest link is compared with the planned
+    relocated target directly - see _relocated_link_target."""
+    if src.is_symlink() != dest.is_symlink():
+        # one of src and dest is a symlink, the other one is a regular
+        # file: they are not the same file
+        return False
+    if src.is_symlink():
+        # both are symlinks - the same file if they point to the same file
+        try:
+            return os.path.samefile(src, dest)
+        except OSError:
+            return False
+    try:
+        return src.read_bytes() == dest.read_bytes()
+    except OSError:
+        return False
+
+
+def _dest_entry_owner(dest, copied_plugins):
+    """Return the name of the role which the existing entry at dest was
+    copied from during this conversion, or None if it was not copied
+    during this conversion - it is left over from a previous conversion
+    of the collection.  A file or a symlink is recorded in
+    copied_plugins when it is copied - see _copy_plugin_file; a
+    directory is not recorded, but it was copied during this conversion
+    if any of the entries in it was."""
+    if dest.is_dir() and not dest.is_symlink():
+        for item in sorted(dest.rglob("*")):
+            if item in copied_plugins:
+                return copied_plugins[item]
+        return None
+    return copied_plugins.get(dest)
+
+
+def _replace_dest_entry(dest, src, copied_plugins, src_role):
+    """Replace the existing entry at dest, which cannot hold the plugin
+    src - a file or a symlink at dest where src is a directory, or a
+    directory at dest where src is a file or a symlink; two real
+    directories are merged instead - see _copy_plugin_tree.  The entry
+    is replaced only if it was not copied from a role of this
+    conversion - it is left over from a previous conversion of the
+    collection, and it is removed as for a stale file - see
+    _copy_plugin_file; otherwise the collision is reported, the existing
+    entry is kept, and src is skipped - one of the plugins must be
+    renamed.  Return True if the entry was removed, False if it was
+    kept."""
+    prev_role = _dest_entry_owner(dest, copied_plugins)
+    if prev_role is not None:
+        src_kind = "directory" if src.is_dir() and not src.is_symlink() else "file"
+        dest_kind = "directory" if dest.is_dir() and not dest.is_symlink() else "file"
+        # a plugin conflict - reported at the error level, so that it is
+        # visible at the default CLI log level too
+        logging.error(
+            f"Plugin {dest} was copied from role {prev_role}, and plugin "
+            f"{src} from role {src_role} has the same name but is a "
+            f"{src_kind}, not a {dest_kind} - skipping {src}; one of the "
+            "plugins must be renamed"
+        )
+        return False
+    if dest.is_dir() and not dest.is_symlink():
+        rmtree(dest)
+    else:
+        dest.unlink()
+    return True
+
+
+def _relocated_link_target(src_link, dest_link, relocate, new_role):
+    """Return the target text for the symlink dest_link, copied from the
+    symlink src_link, so that the link remains valid after the relocation
+    of the module_utils files: the utility files directly in module_utils
+    are relocated to plugins/module_utils/ROLE, while the sub-directories
+    of module_utils are copied as they are - see _module_utils_dest.
+    relocate is the (source module_utils dir, destination module_utils dir)
+    pair of the role being converted.
+    Returns None if the target of the link is not inside the source
+    module_utils dir and cannot be relocated - in that case, the original
+    target is used as is.
+    """
+    src_base, dest_base = relocate
+    link_target = os.readlink(src_link)
+    target_src = Path(os.path.normpath(src_link.parent / link_target))
+    try:
+        rel = target_src.relative_to(src_base)
+    except ValueError:
+        return None
+    # the same layout decision as the copy of the module_utils - see
+    # _module_utils_dest
+    target_dest = _module_utils_dest(src_base, rel, dest_base, new_role)
+    return os.path.relpath(target_dest, dest_link.parent)
+
+
+def _copy_plugin_file(src, dest, copied_plugins, src_role, relocate=None):
+    """Copy the plugin file src to dest.
+    copied_plugins is a dict which maps the destination plugin files copied
+    so far to the names of the roles they were copied from - it is used to
+    detect collisions between plugins with the same name but different
+    content, copied from different roles (the main role or a sub-role)
+    during this conversion.
+    A file or a directory at dest left over from a previous conversion of
+    this collection is overwritten, so that converting an updated role
+    works - a directory at dest, which cannot hold the file or the
+    symlink src, is removed only if it was not copied from a role of
+    this conversion - see _replace_dest_entry; a regular src is copied
+    over a symlink dest - it is not the same file as it, even when the
+    symlink points at src itself - see _plugin_files_same - so that the
+    collection is self-contained.
+    relocate - if not None, the (source module_utils dir, destination
+    module_utils dir) pair of the role being converted; a symlink whose
+    target is inside the source module_utils dir is created at dest with
+    its target rewritten to the relocated location of the target, so that
+    the link does not dangle after the relocation - see
+    _relocated_link_target.  An already present symlink at dest is
+    accepted only if it points to that relocated location, which it is
+    compared with directly - it resolves to the copy of the target
+    inside the collection, not to the source file the src link resolves
+    to, so it cannot be compared through the files they resolve to: a
+    symlink left over from a previous conversion of this collection,
+    which points into the source checkout, is relocated too - the import
+    rewriting does not necessarily replace it, as it writes a plugin
+    file only when its content changes - see _write_plugin_bytes.
+    The copy reads no plugin file - a plugin which is a symlink to a
+    directory cannot be read as a file: the original content of the
+    plugins shared by several roles is recorded by the import rewriting,
+    at its first encounter with each file - see rewrite_plugin_imports.
+    Returns True if dest now holds the plugin (it was copied, or it was
+    already present with the same content), False if it was skipped because
+    of a collision.
+    """
+    # the target which the symlink src, if it is one whose target is
+    # inside the source module_utils dir, is created with at dest - see
+    # _relocated_link_target - computed before an already present dest is
+    # accepted, which the dest link is compared with directly: a symlink
+    # at dest which does not point to the relocated collection target -
+    # e.g. one left over from a previous conversion, pointing into the
+    # source checkout - is not accepted, but proceeds through the
+    # relocation below, so that the collection does not hold a link into
+    # the source checkout
+    relocated_target = None
+    if src.is_symlink() and relocate:
+        relocated_target = _relocated_link_target(src, dest, relocate, src_role)
+    if dest.exists() or dest.is_symlink():
+        if relocated_target is not None:
+            # src is a symlink whose target is relocated: the already
+            # present dest matches when it is a symlink which points to
+            # the planned relocated collection target - the dest link
+            # points inside the collection, and resolves to the copy of
+            # the target there, not to the source file which the src
+            # link resolves to, so _plugin_files_same cannot be used to
+            # compare them
+            same_plugin = dest.is_symlink() and os.path.normpath(
+                os.readlink(dest)
+            ) == os.path.normpath(relocated_target)
+        else:
+            # no relocated target - an ordinary plugin file or a symlink
+            # copied as is: the already present dest matches when it is
+            # the same file, or a regular file with the same content
+            same_plugin = _plugin_files_same(src, dest)
+        if same_plugin:
+            # the original content of the shared plugin is not recorded
+            # here - the copy reads no plugin file, which would fail
+            # for a plugin which is a symlink to a sub-directory of the
+            # module_utils - it is recorded by the import rewriting, at
+            # its first encounter with each file - see
+            # rewrite_plugin_imports
+            logging.debug(f"Plugin {src} is already present at {dest}")
+            copied_plugins.setdefault(dest, src_role)
+            return True
+        if dest.is_dir() and not dest.is_symlink():
+            # a real directory occupies the place of the file or the
+            # symlink - it cannot be overwritten by it, and it must not
+            # be written into
+            if not _replace_dest_entry(dest, src, copied_plugins, src_role):
+                return False
+        elif dest in copied_plugins:
+            # a plugin conflict - reported at the error level, so that it
+            # is visible at the default CLI log level too
+            logging.error(
+                f"Plugin {dest} was copied from role {copied_plugins[dest]}, and "
+                f"plugin {src} from role {src_role} has the same name but a "
+                f"different content - skipping {src}; one of the plugins must "
+                "be renamed"
+            )
+            return False
+        else:
+            # dest is a stale file left over from a previous conversion of
+            # this collection - overwrite it - note that copy2 cannot
+            # overwrite a symlink, it has to be removed first
+            dest.unlink()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    logging.info(f"Copying plugin {src} to {dest}")
+    if relocated_target is not None:
+        # the link target is rewritten to the relocated location of the
+        # target - copy2 would copy the link with the original target,
+        # which may dangle after the relocation
+        dest.symlink_to(relocated_target)
+        copied_plugins[dest] = src_role
+        return True
+    copy2(src, dest, follow_symlinks=False)
+    copied_plugins[dest] = src_role
+    return True
+
+
+def _copy_plugin_tree(src, dest, copied_plugins, src_role, relocate=None):
+    """Copy the plugin directory tree src to dest, file by file, so that
+    collisions with plugins copied from other roles can be detected.
+    A real directory at dest is merged with src - e.g. a sub-directory of
+    module_utils, which is shared by the roles of the collection; a file
+    or a symlink at dest, where src is a directory, is replaced only if
+    it was not copied from a role of this conversion - see
+    _replace_dest_entry - so that the copy does not descend into it, in
+    particular not through a symlink, which could modify a file outside
+    the collection.
+    Returns the list of the destination files."""
+    plugin_files = []
+    if not src.is_dir():
+        return plugin_files
+    for item in sorted(src.iterdir()):
+        subdest = dest / item.name
+        if item.is_dir() and not item.is_symlink():
+            # a real directory: it is merged with an existing real
+            # directory at subdest - a file or a symlink at subdest,
+            # including a symlink to a directory, is not merged with it
+            if subdest.is_symlink() or (subdest.exists() and not subdest.is_dir()):
+                if not _replace_dest_entry(subdest, item, copied_plugins, src_role):
+                    continue
+            plugin_files.extend(
+                _copy_plugin_tree(item, subdest, copied_plugins, src_role, relocate)
+            )
+        else:
+            # a file, or a symlink - symlinks are copied as symlinks
+            if _copy_plugin_file(item, subdest, copied_plugins, src_role, relocate):
+                plugin_files.append(subdest)
+    return plugin_files
+
+
+def convert_role_plugins(src_path, dest_path, new_role, copied_plugins=None):
+    """Convert the plugins in the legacy role plugin directories (library,
+    filter_plugins, test_plugins, etc.) of the role at src_path to top-level
+    plugins of the collection at dest_path.
+
+    library/*.py are copied to dest_path/plugins/modules/*.py
+    module_utils/*.py are copied to dest_path/plugins/module_utils/NEW_ROLE/*.py
+    module_utils/subdir/*.py are copied to
+    dest_path/plugins/module_utils/subdir/*.py
+    the other plugin dirs e.g. filter_plugins/*.py are copied to
+    dest_path/plugins/filter/*.py, etc.
+
+    The directory-entry collision policy is applied to the role-specific
+    directory plugins/module_utils/NEW_ROLE before its children - the
+    utility files directly in the module_utils dir of the role - are
+    copied into it: a real directory at the path is merged with them,
+    while a file or a symlink at the path is replaced only if it is
+    left over from a previous conversion of the collection - an entry
+    copied from another role of this conversion is a collision, which
+    is reported, while the existing entry is kept and the utility files
+    of the role are skipped, so that a symlink at the path cannot
+    redirect the copy of the children - see _replace_dest_entry.
+
+    This is used for the main role as well as for its sub-roles - the plugins
+    of all of the roles live in the same top-level plugins directories of the
+    collection.
+    copied_plugins is a dict shared across the calls for the main role and
+    its sub-roles, used to detect collisions between plugins with the same
+    name but different content - see _copy_plugin_file.
+
+    Returns the list of the destination plugin files.
+    """
+    if copied_plugins is None:
+        copied_plugins = {}
+    plugin_dir = dest_path / "plugins"
+    plugin_files = []
+    # If plugin is in SUBDIR (currently, just module_utils),
+    #   module_utils/*.py are to dest_path/plugins/module_utils/ROLE/*.py
+    #   module_utils/subdir/*.py are to dest_path/plugins/module_utils/subdir/*.py
+    SUBDIR = ("module_utils",)
+    # used to rewrite the targets of the symlinks to the utility files, so
+    # that the links remain valid after the relocation - see
+    # _relocated_link_target
+    relocate = (src_path / "module_utils", plugin_dir / "module_utils")
+    for plugin in PLUGINS:
+        src = src_path / plugin
+        plugin_name = dir_to_plugin(plugin)
+        if not src.is_dir():
+            continue
+        if plugin in SUBDIR:
+            # the role-specific directory which holds the utility files
+            # directly in the module_utils dir of the role - see the
+            # else branch of the loop below
+            role_dest = plugin_dir / plugin_name / new_role
+            # whether the utility files can still be copied into
+            # role_dest - see the else branch of the loop below
+            role_dest_ok = True
+            for sr in sorted(src.iterdir()):
+                if sr.is_dir() and not sr.is_symlink():
+                    # If src/sr is a directory, copy it to the dest
+                    dest = plugin_dir / plugin_name / sr.name
+                    plugin_files.extend(
+                        _copy_plugin_tree(sr, dest, copied_plugins, new_role, relocate)
+                    )
+                elif sr.is_dir():
+                    # a symlink to a sub-directory - copy it as a symlink to
+                    # plugins/module_utils/sr.name
+                    dest = plugin_dir / plugin_name / sr.name
+                    if _copy_plugin_file(sr, dest, copied_plugins, new_role, relocate):
+                        plugin_files.append(dest)
+                else:
+                    # Otherwise, copy it to the plugins/plugin_name/ROLE.
+                    # This also applies to a symlink to a utility file - the
+                    # link and its target are both kept under ROLE, so that
+                    # the link remains valid after the relocation.
+                    dest = role_dest / sr.name
+                    if role_dest_ok and (
+                        role_dest.is_symlink()
+                        or (role_dest.exists() and not role_dest.is_dir())
+                    ):
+                        # a symlink or a regular file occupies the place of
+                        # the role-specific directory - the children cannot
+                        # be copied into it: the copy would descend into the
+                        # symlink, and write outside the collection or into
+                        # the files of another role, while the ownership of
+                        # the path, not of the file, would be recorded - and
+                        # the entries cannot be created under a regular
+                        # file at all; the directory-entry collision policy
+                        # is applied to it, so that the entry is replaced
+                        # only if it is left over from a previous conversion
+                        # of the collection - an entry copied from another
+                        # role of this conversion is a collision, which is
+                        # reported, while the existing entry is kept and the
+                        # utility files of this role are skipped - see
+                        # _replace_dest_entry.  A real directory at the path
+                        # is merged with the children - the per-file
+                        # collision checks of _copy_plugin_file apply to
+                        # them
+                        role_dest_ok = _replace_dest_entry(
+                            role_dest, src, copied_plugins, new_role
+                        )
+                    if not role_dest_ok:
+                        continue
+                    if _copy_plugin_file(sr, dest, copied_plugins, new_role, relocate):
+                        plugin_files.append(dest)
+        else:
+            dest = plugin_dir / plugin_name
+            plugin_files.extend(
+                _copy_plugin_tree(src, dest, copied_plugins, new_role, relocate)
+            )
+    return plugin_files
+
+
+def _realpath_in_collection(path):
+    """Return the real path of path if it is inside the collection at
+    config["dest_path"], None otherwise - e.g. None for a symlink whose
+    target is a file outside the collection."""
+    resolved = Path(os.path.realpath(path))
+    dest = Path(os.path.realpath(config["dest_path"]))
+    try:
+        resolved.relative_to(dest)
+    except ValueError:
+        return None
+    return resolved
+
+
+def _plugin_file_key(path):
+    """Return the key which identifies the plugin file at path for the
+    bookkeeping of the import rewriting - the original content of the
+    file and the role it was rewritten for: the real path of the file if
+    it is inside the collection, so that a symlink and its target, which
+    are two entry points for the same file, share one record; the path
+    itself otherwise - a symlink to a file outside the collection is
+    replaced with a regular file when it is written, see
+    _write_plugin_bytes, so it is a resource of its own."""
+    resolved = _realpath_in_collection(path)
+    if resolved is not None:
+        return resolved
+    return path
+
+
+def _write_plugin_bytes(full_path, new_text):
+    """Write new_text to the plugin file full_path.  full_path may be a
+    symlink whose target is outside the destination collection - e.g. a
+    symlink to a file outside the role, copied as is because its target
+    is not inside the module_utils dir of the role - see
+    _copy_plugin_file: writing through such a link would modify the file
+    it points to, outside the collection.  The link is replaced with a
+    regular file holding the rewritten content, so that the collection
+    is self-contained, and the file the link pointed to is left
+    untouched.  A symlink whose target is inside the collection is
+    written through, so that the link and its target stay together - see
+    _relocated_link_target."""
+    if full_path.is_symlink() and _realpath_in_collection(full_path) is None:
+        # the target of the link is outside the collection - do not
+        # write through the link
+        logging.warning(
+            f"Plugin symlink {full_path} -> {os.readlink(full_path)} "
+            f"points outside the collection {config['dest_path']} - "
+            "replacing it with a regular file with the rewritten "
+            "content, so that the file it points to is not modified"
+        )
+        full_path.unlink()
+    full_path.write_bytes(new_text)
+
+
+def _ast_node_span(node, line_starts):
+    """Return the (start, end) byte offsets of the source span of the
+    ast node in a bytes text whose lines start at the byte offsets
+    line_starts - the column offsets of the ast are UTF-8 byte offsets,
+    so the text must be the UTF-8 representation of the source: a
+    source encoded differently is converted to its UTF-8 representation
+    for the rewriting, and the result is encoded back - see
+    _rewrite_alias_scope."""
+    start = line_starts[node.lineno - 1] + node.col_offset
+    end = line_starts[node.end_lineno - 1] + node.end_col_offset
+    return (start, end)
+
+
+def _subtract_spans(spans, holes):
+    """Return the (start, end) spans with the holes - a list of
+    (start, end) spans - removed from them."""
+    result = []
+    for start, end in spans:
+        pieces = [(start, end)]
+        for hole_start, hole_end in holes:
+            next_pieces = []
+            for piece_start, piece_end in pieces:
+                if hole_end <= piece_start or hole_start >= piece_end:
+                    next_pieces.append((piece_start, piece_end))
+                    continue
+                if hole_start > piece_start:
+                    next_pieces.append((piece_start, hole_start))
+                if hole_end < piece_end:
+                    next_pieces.append((hole_end, piece_end))
+            pieces = next_pieces
+        result.extend(pieces)
+    return result
+
+
+def _function_arg_names(args):
+    """Return the names of the parameters of the ast.arguments node
+    args."""
+    names = [a.arg for a in args.posonlyargs + args.args + args.kwonlyargs]
+    if args.vararg is not None:
+        names.append(args.vararg.arg)
+    if args.kwarg is not None:
+        names.append(args.kwarg.arg)
+    return names
+
+
+def _function_binds_name(func, alias):
+    """Return True when the function or lambda node func binds the name
+    alias: as one of its parameters, or as a local variable of its
+    whole scope - a name assigned anywhere in the body of a function is
+    local to the whole function, so the module-level alias is shadowed
+    everywhere in it, and a reference to the module path must keep the
+    qualified path there, which resolves through the top-level package
+    of the collection, not through the shadowed name.  The nested
+    function and lambda scopes are not descended into - they bind their
+    own names, and they are examined on their own."""
+    if alias in _function_arg_names(func.args):
+        return True
+    body = func.body if isinstance(func.body, list) else [func.body]
+    stack = list(reversed(body))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            # a nested scope - do not descend into it; a nested def
+            # binds its name in this scope, a lambda has no name
+            if not isinstance(node, ast.Lambda) and node.name == alias:
+                return True
+            continue
+        if (
+            isinstance(node, ast.Name)
+            and node.id == alias
+            and isinstance(node.ctx, ast.Store)
+        ):
+            # an assignment, a loop, with, comprehension or except
+            # target, or a walrus expression - a local variable of the
+            # whole function; the targets of a comprehension bind their
+            # own scope, but a reference rewritten to the alias inside
+            # it would resolve to the target, so it is counted as a
+            # binding of the function too
+            return True
+        if isinstance(node, ast.ClassDef) and node.name == alias:
+            # a nested class binds its name in this scope
+            return True
+        if isinstance(node, ast.alias) and (
+            node.asname == alias
+            or (node.asname is None and node.name.split(".")[0] == alias)
+        ):
+            # an import binds the name it is imported as
+            return True
+        if isinstance(node, ast.ExceptHandler) and node.name == alias:
+            # an except clause binds its name
+            return True
+        stack.extend(reversed(list(ast.iter_child_nodes(node))))
+    return False
+
+
+def _scope_rebind_offset(body, alias, clause_start, line_starts):
+    """Return the byte offset of the first binding of the name alias in
+    the statement list body which follows the byte offset clause_start
+    of the aliased import clause, or None when no binding of the name
+    follows it: an assignment, an augmented assignment, a deletion, a
+    loop, a with or an except target, or a walrus expression of the
+    name, a function or a class definition of it, or an import of it -
+    the alias is bound to the module of the import only until the first
+    such rebinding, and a reference after it does not resolve to the
+    module anymore, so it keeps the qualified collection module path -
+    see _rewrite_alias_scope.  The statements of the nested function,
+    lambda, class and comprehension scopes are not descended into: they
+    bind their own names, and the spans of the functions which bind the
+    name are excluded from the alias rewriting separately - see
+    _function_binds_name.  The import clause itself is not a rebinding
+    - it binds the alias to the module.  The positions of the import
+    aliases need Python 3.10, so the offset of the whole import
+    statement is used for an import which rebinds the name."""
+    rebind = None
+
+    def record(offset):
+        # keep the first binding which follows the import clause - the
+        # clause itself, and any binding before it, rebinds the name to
+        # the module of the import, and the references after the clause
+        # still resolve to it
+        nonlocal rebind
+        if offset > clause_start and (rebind is None or offset < rebind):
+            rebind = offset
+
+    stack = list(reversed(body))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Name):
+            if node.id == alias and isinstance(node.ctx, (ast.Store, ast.Del)):
+                # an assignment, an augmented assignment or a deletion
+                # target, a loop, a with or an except target, or a
+                # walrus expression - a binding of the name at this
+                # level; a Load of the name is a reference, not a
+                # binding
+                record(_ast_node_span(node, line_starts)[0])
+            continue
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            # a nested function binds its name in this scope - do not
+            # descend into its body: it binds its own names
+            if node.name == alias:
+                record(_ast_node_span(node, line_starts)[0])
+            continue
+        if isinstance(node, (ast.Lambda, ast.ClassDef)):
+            # a nested scope - do not descend into it; a nested class
+            # binds its name in this scope
+            if isinstance(node, ast.ClassDef) and node.name == alias:
+                record(_ast_node_span(node, line_starts)[0])
+            continue
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            # an import binds the name it is imported as
+            if any(
+                name.asname == alias
+                or (name.asname is None and name.name.split(".")[0] == alias)
+                for name in node.names
+            ):
+                record(_ast_node_span(node, line_starts)[0])
+            continue
+        if isinstance(node, ast.ExceptHandler) and node.name == alias:
+            # an except clause binds its name
+            record(_ast_node_span(node, line_starts)[0])
+        if isinstance(
+            node,
+            (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp),
+        ):
+            # a comprehension binds the names of its targets in its own
+            # scope - do not descend into it
+            continue
+        stack.extend(reversed(list(ast.iter_child_nodes(node))))
+    return rebind
+
+
+def _alias_rewrite_exclusions(text, alias, clause_start):
+    """Return the list of the (start, end) byte spans in the bytes text
+    where the alias substitution of _rewrite_alias_scope must not
+    apply, sorted and non-overlapping: the spans of the string literals
+    of the code, and the spans of the functions and lambdas which bind
+    the alias name, as a parameter or as a local variable.  A module
+    path inside a string literal - a plain string, a literal chunk of
+    an f-string, or a docstring - is the path of the module, not a name
+    bound by the aliased import, and the alias is shadowed in a
+    function which binds its name, so the substitution must not rewrite
+    either to the alias - a module path in the expression part of an
+    f-string is code, and stays rewritable: the spans of its
+    expressions are carved out of the string spans, because on Python
+    before 3.12 the positions of the constant chunks of an f-string
+    are not precise, and span the whole f-string.  clause_start is the
+    byte offset of the aliased import clause which defines the scope:
+    the innermost function containing it is the owner of the scope -
+    the import binds the alias in it, e.g. a local import inside the
+    function - so it is not one of the functions which shadow the
+    alias, even though it binds its name.  The spans of the statements
+    from the first module-level rebinding of the alias after the
+    clause to the end of the text are excluded too: the alias is bound
+    to the module of the import only until that rebinding - an
+    assignment, a deletion, a definition, an import or an except
+    handler of the name at the module level - and a reference after it
+    does not resolve to the module anymore, so it keeps the qualified
+    collection module path - see _scope_rebind_offset.  The spans are
+    identified from the Python syntax of the text, since a textual
+    substitution cannot tell the code from the strings in it, nor the
+    scopes of the functions from the indentation alone.  The text is
+    parsed as the str it decodes to as UTF-8, not as the bytes with the
+    coding declaration of the file: the column offsets of the ast are
+    UTF-8 byte offsets, so they align with the UTF-8 representation of
+    the source which _rewrite_alias_scope edits - the coding
+    declaration inside a text which is not its UTF-8 representation
+    anymore would decode it differently.  None is returned when the
+    text does not parse as Python code - the spans cannot be
+    determined, and the substitution applies to the whole lines, as it
+    did before."""
+    try:
+        tree = ast.parse(text.decode("utf-8"))
+    except (SyntaxError, ValueError, UnicodeDecodeError):
+        return None
+    # the names of the parameters and the local variables of the ast
+    # are strings - the alias of the import rewrite is the bytes name
+    # the pattern substitutes
+    if isinstance(alias, bytes):
+        alias = alias.decode("utf-8")
+    line_starts = []
+    pos = 0
+    for line in text.split(b"\n"):
+        line_starts.append(pos)
+        pos += len(line) + 1
+    # the innermost function or lambda which contains the aliased
+    # import - the owner of the alias scope
+    owner = None
+    owner_span = None
+    string_spans = []
+    # the spans of the expressions of the formatted values - the
+    # expression part of an f-string is code, not a string literal: on
+    # Python before 3.12 the positions of the constant chunks of an
+    # f-string are not precise - they span the whole f-string - so the
+    # spans of the expressions are carved out of the string spans; on
+    # Python 3.12 and later the chunks have precise positions, and the
+    # spans do not overlap - see _subtract_spans
+    holes = []
+    function_spans = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+            string_spans.append(_ast_node_span(node, line_starts))
+        elif isinstance(node, ast.FormattedValue):
+            holes.append(_ast_node_span(node.value, line_starts))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            span = _ast_node_span(node, line_starts)
+            if span[0] <= clause_start < span[1]:
+                if owner_span is None or span[1] - span[0] < (
+                    owner_span[1] - owner_span[0]
+                ):
+                    owner = node
+                    owner_span = span
+            if node is not owner and _function_binds_name(node, alias):
+                function_spans.append(span)
+    # the first module-level rebinding of the alias after the import
+    # clause - an assignment, a deletion, a definition, an import or an
+    # except handler of that name at the module level: the alias is
+    # bound to the module of the import only until it, and a reference
+    # after it does not resolve to the module anymore, so the
+    # substitution must not rewrite it to the alias - it keeps the
+    # qualified collection module path, which resolves through the
+    # top-level package of the collection - see _scope_rebind_offset
+    rebind = _scope_rebind_offset(tree.body, alias, clause_start, line_starts)
+    if rebind is not None:
+        function_spans.append((rebind, len(text)))
+    spans = _subtract_spans(string_spans, holes) + function_spans
+    spans.sort()
+    merged = []
+    for start, end in spans:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _rewrite_alias_scope(text, orig_module_path, coll_module_path, alias):
+    """Rewrite the references to the module of an explicitly aliased
+    import - `import ansible.module_utils.MOD as alias`, rewritten to
+    `import COLL_MODULE_PATH as alias` - which are within the scope of
+    the alias, to the alias: an aliased import binds only the alias, not
+    the top-level collection package, so the references rewritten to the
+    collection module path - by the additional rewrites, recorded for
+    the imports without aliases - would not resolve through it.
+    Only the references through the attributes of the module - its path
+    followed by a dot, like COLL_MODULE_PATH.run() - are rewritten to
+    the alias: a bare reference to the module path could only resolve in
+    the source through a name bound by another import - an aliased import
+    binds only the alias - so it keeps the collection module path, which
+    resolves the same way after the conversion, and so does a module
+    path in a string literal - the path of the module, not a name bound
+    by the import: the string literals are identified from the Python
+    syntax of the file, and a file which does not parse keeps the
+    substitution over the whole lines, as it did before - see
+    _alias_rewrite_exclusions.  The references inside a function which
+    binds the alias name - as a parameter or as a local variable - keep
+    the qualified collection module path too: the alias is shadowed
+    there, and the qualified path resolves through the top-level
+    package of the collection, which another import binds, not through
+    the shadowed name.
+    The scope of the alias starts at the end of the import statement,
+    and ends at the end of the enclosing block - the end of the file for
+    a module-level import, the first line indented less than the import
+    for a local import.  An import inside the inline suite of a
+    compound statement, like `if condition: import ... as alias`, has
+    no scope at all: the alias is bound only when the statement runs
+    and only within the suite, which ends at the end of the line, so
+    the references after the line are not guaranteed to be preceded by
+    the import - they keep the qualified collection module path.  The
+    references to the original module path are
+    rewritten too - they are not rewritten by the additional rewrites,
+    which are recorded for the imports without aliases only.  The import
+    statements within the scope are not rewritten - a module path in an
+    import statement is imported, not referenced through the alias.
+    A module-level rebinding of the alias name - an assignment, a
+    deletion, a definition, an import or an except handler of it at
+    the module level - ends the scope too: a reference after it does
+    not resolve to the module of the import anymore, so it keeps the
+    qualified collection module path, while the references between the
+    import and the rebinding are still rewritten to the alias - see
+    _alias_rewrite_exclusions.
+    The exclusion spans are computed from the Python syntax of the
+    file - see _alias_rewrite_exclusions - whose column offsets are
+    UTF-8 byte offsets, while the file may be encoded in another source
+    encoding: the substitution is done on a consistent UTF-8
+    representation of the text - the module paths and the alias are
+    ASCII, so they are found in it the same way - and the result is
+    encoded back to the source encoding, so that the spans align with
+    the bytes being edited."""
+    # the UTF-8 representation of the text, and the encoding to encode
+    # the result back to - None when the text is already its UTF-8
+    # representation, the common case, or when its source encoding
+    # cannot be determined, or it does not decode with it - e.g. it is
+    # not valid UTF-8 - in which case the ast parse of the exclusions
+    # fails too, and the substitution applies to the whole lines - see
+    # _alias_rewrite_exclusions
+    original_text = text
+    source_encoding = None
+    try:
+        source_encoding = tokenize.detect_encoding(io.BytesIO(text).readline)[0]
+        utf8_text = text.decode(source_encoding).encode("utf-8")
+        if utf8_text != text:
+            text = utf8_text
+    except (SyntaxError, UnicodeDecodeError, LookupError):
+        source_encoding = None
+    # the aliased import clause - possibly comma-listed, like
+    # `import os, COLL_MODULE_PATH as alias`
+    clause_re = re.compile(
+        re.escape(coll_module_path)
+        + rb"\s+as\s+"
+        + re.escape(alias)
+        + rb"(?![A-Za-z0-9_])"
+    )
+    clause = clause_re.search(text)
+    if clause is None:
+        # the aliased import is not in the text - e.g. the rewrite was
+        # recorded for a file which shares its content with this one
+        return original_text
+    line_end = text.find(b"\n", clause.end())
+    if line_end < 0:
+        # nothing follows the import statement
+        return original_text
+    # the indentation of the import statement - the scope of a local
+    # import ends at the first line indented less than it
+    line_start = text.rfind(b"\n", 0, clause.start()) + 1
+    line = text[line_start:line_end]
+    stripped = line.lstrip(b" \t")
+    indent = line[: len(line) - len(stripped)]
+    # the import keyword of the import statement which holds the
+    # aliased clause: the last `import` keyword before the clause on
+    # its line - see IMPORT_KEYWORD_RE
+    import_kw = None
+    for match in IMPORT_KEYWORD_RE.finditer(text, line_start, clause.start()):
+        import_kw = match.start()
+    prefix = text[line_start:import_kw].rstrip(b" \t") if import_kw is not None else b""
+    if prefix.endswith(b":"):
+        # the import is part of the inline suite of a compound
+        # statement, like `if condition: import COLL_MODULE_PATH as
+        # alias` - the suite ends at the end of the line, and the alias
+        # is bound only when the statement runs and only within the
+        # suite: a reference after the line is not guaranteed to be
+        # preceded by the import - a conditional import may not have
+        # run at all - so it is not within the scope of the alias, and
+        # it keeps the qualified collection module path, which resolves
+        # through the top-level package of the collection, bound by the
+        # unaliased import, the way the original path resolved in the
+        # source.  The references on the line of the import itself are
+        # never rewritten - see scope_start below
+        return original_text
+    scope_end = len(text)
+    if indent:
+        pos = line_end + 1
+        while pos < len(text):
+            next_end = text.find(b"\n", pos)
+            if next_end < 0:
+                next_end = len(text)
+            block_line = text[pos:next_end]
+            block_stripped = block_line.lstrip(b" \t")
+            if block_stripped and not block_stripped.startswith(b"#"):
+                block_indent = block_line[: len(block_line) - len(block_stripped)]
+                if len(block_indent) < len(indent):
+                    scope_end = pos
+                    break
+            pos = next_end + 1
+
+    # rewrite the references through the attributes of the module - to
+    # the original path, and to the collection path, which the
+    # additional rewrites may have already substituted for it - to the
+    # alias, line by line, skipping the import statements, and applying
+    # the substitution only to the code of each line - not to its
+    # string literals, which hold the path of the module, not a name
+    # bound by the aliased import - see _alias_rewrite_exclusions
+    def substitute(segment):
+        for module_path in (orig_module_path, coll_module_path):
+            pattern = re.compile(re.escape(module_path) + rb"(?=\.)")
+            segment = pattern.sub(alias, segment)
+        return segment
+
+    # the byte spans of the text where the substitution must not apply
+    # - the string literals, and the functions which bind the alias
+    # name - None when the text does not parse as Python code, and the
+    # spans cannot be determined
+    exclusions = _alias_rewrite_exclusions(text, alias, clause.start())
+    scope_start = line_end + 1
+    lines = text[scope_start:scope_end].split(b"\n")
+    line_start = scope_start
+    for i, scope_line in enumerate(lines):
+        scope_stripped = scope_line.lstrip(b" \t")
+        if not (
+            scope_stripped.startswith(b"import ") or scope_stripped.startswith(b"from ")
+        ):
+            if exclusions is None:
+                # the text does not parse - the substitution applies to
+                # the whole line, as it did before
+                lines[i] = substitute(scope_line)
+            else:
+                # the substitution applies to the parts of the line
+                # which are outside the excluded spans - the code
+                line_stop = line_start + len(scope_line)
+                pos = line_start
+                parts = []
+                for start, end in exclusions:
+                    if end <= line_start or start >= line_stop:
+                        continue
+                    if start > pos:
+                        parts.append(substitute(text[pos:start]))
+                    excl_start = max(pos, start)
+                    excl_stop = min(end, line_stop)
+                    parts.append(text[excl_start:excl_stop])
+                    pos = excl_stop
+                    if pos >= line_stop:
+                        break
+                if pos < line_stop:
+                    parts.append(substitute(text[pos:line_stop]))
+                lines[i] = b"".join(parts)
+        line_start += len(scope_line) + 1
+    result = text[:scope_start] + b"\n".join(lines) + text[scope_end:]
+    if source_encoding is not None:
+        # the result is encoded back to the source encoding of the
+        # file - it holds the characters of the original text, with the
+        # ASCII module paths substituted, so the encoding cannot fail
+        result = result.decode("utf-8").encode(source_encoding)
+    return result
+
+
+def rewrite_plugin_imports(
+    plugin_files, src_path, role, shared_content=None, plugin_roles=None
+):
+    """Update the python code in plugin_files, copied from the role at
+    src_path (whose name in the collection is role), which imports modules
+    in ansible.module_utils, to import them from the collection instead.
+    The references to the original ansible.module_utils module paths, in
+    the same file or in the other files of the role, are rewritten to the
+    collection module paths generated for the imports - the import
+    statements are rewritten in a first pass over the files, which
+    records the rewrites for the references, and the recorded rewrites
+    are applied to all the files in a second pass, after all of them
+    were recorded, so that the result does not depend on the order of
+    the files.  The explicitly aliased imports keep their aliases
+    unchanged - only the module paths are rewritten - and the references
+    to their modules which are within the scope of an alias are rewritten
+    to the alias, the only name an aliased import binds - see
+    _rewrite_alias_scope.
+    The import rewriting is role-dependent - the module_utils of each role
+    are relocated to a role-specific directory of the collection - so the
+    same plugin source may be converted differently for different roles.
+    The original content and the ownership of a plugin file are recorded
+    by the resolved target of the file - see _plugin_file_key - so that a
+    symlink and its target, which are two entry points for the same file,
+    share one record: shared_content is a dict which maps the resolved
+    targets to the original content of the files - for those files, the
+    converted content of this role is computed from the original content,
+    because the file may have already been rewritten for another role, or
+    for this role through a symlink pointing to it.  The original content
+    is recorded at the first read of the file here: all the plugin files
+    of all the roles are copied before their rewriting begins - the copy
+    does not modify the content, and it reads none of them either, so
+    that a plugin which is a symlink to a sub-directory does not fail to
+    be read - and a file is written only after its original content was
+    recorded, so the first read of a file, by any role, is of its
+    original content.
+    plugin_roles is a dict which maps the resolved targets of the plugin
+    files processed so far to the roles they were rewritten for - when a
+    plugin is shared by several roles, a destination which holds the
+    conversion of another role is not accepted if the converted content of
+    this role differs from it: the conflict is reported, and the version
+    of the first role is kept - this is checked before the file is
+    written, so that processing a symlink cannot overwrite its target.  A
+    plugin with a single name cannot have several destinations in the
+    collection - one of the plugins must be renamed."""
+    config["src_path"] = src_path
+    config["role"] = role
+    additional_rewrites = []
+    config["additional_rewrites"] = additional_rewrites
+    # rewrite the module_utils first, then the other plugins (modules, etc.),
+    # as the module_utils may provide the rewrites used by the modules
+    module_utils_dir = config["module_utils_dir"]
+    plugin_files = sorted(
+        plugin_files, key=lambda p: (module_utils_dir not in p.parents, str(p))
+    )
+    # process each destination file at most once for this role: a symlink
+    # and its target are two entry points for the same file, which share
+    # the original content and the ownership record - see _plugin_file_key
+    processed_keys = set()
+    # The import statements are rewritten in a first pass over the files,
+    # which records the additional rewrites for the references to the
+    # original module paths, and the recorded rewrites are applied to all
+    # the files in a second pass, after all of them were recorded, so
+    # that the result does not depend on the order of the files: a
+    # reference to the original module path, in a string or in a comment,
+    # is rewritten whether the file which holds the import of the module
+    # is processed before it or after it
+    rewrite_files = []
+    for full_path in plugin_files:
+        if os.path.splitext(full_path.name)[1] != ".py":
+            continue
+        if full_path.is_symlink() and not full_path.exists():
+            # a dangling symlink - e.g. a symlink whose target could not be
+            # relocated - see _copy_plugin_file
+            logging.warning(
+                f"Skipping dangling plugin symlink {full_path} -> "
+                f"{os.readlink(full_path)}"
+            )
+            continue
+        if full_path.is_symlink() and not os.path.isfile(full_path):
+            # a symlink which resolves to a directory - e.g. a .py-named
+            # symlink to a sub-directory of module_utils, copied as a
+            # symlink to the relocated sub-directory - see
+            # _copy_plugin_file: it is not a Python file, and reading it
+            # would fail - only a symlink which resolves to a regular
+            # Python file is rewritten, through the link
+            logging.debug(f"Skipping plugin symlink to a directory {full_path}")
+            continue
+        key = _plugin_file_key(full_path)
+        if key in processed_keys:
+            # the file was already processed for this role through another
+            # entry point - e.g. a symlink pointing to it, which was
+            # written through
+            continue
+        processed_keys.add(key)
+        # use the original content of the file, keyed by its resolved
+        # target: the file may have already been rewritten for another
+        # role, or for this role through a symlink pointing to it - the
+        # original content is recorded at the first read of the file
+        # here, after the file-type checks above: all the plugin files
+        # are copied before the rewriting begins, and a file is written
+        # only after its content was recorded, so the first read of a
+        # file, by any role, is of its original content
+        if shared_content is not None:
+            if key in shared_content:
+                text = shared_content[key]
+            else:
+                text = full_path.read_bytes()
+                shared_content[key] = text
+        else:
+            text = full_path.read_bytes()
+        # the alias rewrites of the explicitly aliased imports of this
+        # file - see import_replace - applied to this file only, within
+        # the scope of each alias - see _rewrite_alias_scope
+        config["alias_rewrites"] = []
+        new_text = IMPORT_RE.sub(import_replace, text)
+        # rewrite the root-level `from ansible.module_utils import ...`
+        # imports first - each name of the import list is resolved
+        # independently, against the module_utils of the role being
+        # converted, and the names are grouped by their resolved package
+        # - see root_from_replace; FROM_RE does not match the root-level
+        # imports at all, so the ones root_from_replace leaves unchanged
+        # - the all-external ones - are not redirected to the collection
+        # module_utils by from_replace
+        new_text = ROOT_FROM_RE.sub(root_from_replace, new_text)
+        new_text = FROM_RE.sub(from_replace, new_text)
+        rewrite_files.append((full_path, key, text, new_text, config["alias_rewrites"]))
+    for full_path, key, text, new_text, alias_rewrites in rewrite_files:
+        # Rewrite the remaining references to the original module paths
+        # (e.g. in strings, or in import statements not rewritten above,
+        # like `import os, ansible.module_utils.ROLE.util as util`) to the
+        # collection module path - the name bound by the import generated
+        # for the path, which the references resolve through.  The
+        # references within the scope of the alias of an explicitly
+        # aliased import are rewritten to the alias instead - the only
+        # name an aliased import binds - and the ` as alias` parts of the
+        # explicitly aliased imports are preserved unchanged.
+        for orig_module_path, coll_module_path in additional_rewrites:
+            # rewrite the references to the complete module name only: a
+            # longer identifier which continues with an identifier
+            # character, like the underscore in util_extra for util, is a
+            # different module, not a reference to this one, while a dot
+            # after the module name, like in util.run(), references an
+            # attribute of the module and is rewritten
+            pattern = re.compile(re.escape(orig_module_path) + rb"(?![A-Za-z0-9_])")
+            new_text = pattern.sub(coll_module_path, new_text)
+        for orig_module_path, coll_module_path, alias in alias_rewrites:
+            new_text = _rewrite_alias_scope(
+                new_text, orig_module_path, coll_module_path, alias
+            )
+
+        if plugin_roles is not None:
+            prev_role = plugin_roles.get(key)
+            if prev_role is not None and prev_role != role:
+                # the plugin is shared with another role of this
+                # conversion - the file holds the conversion of that role,
+                # whether it was written through this path or through a
+                # symlink pointing to it: accept the shared destination
+                # only if the converted content of this role is the same -
+                # this is checked before the file is written, so that
+                # processing a symlink cannot overwrite its target
+                if new_text != full_path.read_bytes():
+                    # a plugin conflict - reported at the error level, so
+                    # that it is visible at the default CLI log level too
+                    logging.error(
+                        f"Plugin {full_path} has the same content in the "
+                        f"roles {prev_role} and {role}, but their imports "
+                        "are rewritten differently, because each role has "
+                        "its own module_utils - keeping the version from "
+                        f"{prev_role}; one of the plugins must be renamed"
+                    )
+                continue
+        if text != new_text:
+            logging.info("Rewriting imports for {}".format(full_path))
+            _write_plugin_bytes(full_path, new_text)
+        if plugin_roles is not None:
+            # the plugin is processed for this role, even if it did not
+            # need any rewriting - its content is the conversion of this
+            # role, and a conflict with another role is detected above
+            plugin_roles[key] = role
 
 
 def cleanup_symlinks(path, role, rmlist):
@@ -829,8 +2168,47 @@ def cleanup_symlinks(path, role, rmlist):
                 roles_dir.rmdir()
 
 
-def gather_module_utils_parts(module_utils_dir):
-    module_utils = []
+class ModuleUtilsParts(list):
+    """The module_utils parts of the converted collection - the list of
+    the parts of each utility file, see gather_module_utils_parts - which
+    retains the source-role ownership of the parts: the flat module_utils
+    files of a role are relocated to its role-specific directory of the
+    collection, while the module_utils sub-directories are relocated to
+    the shared collection module_utils, so that the utilities combined
+    from the several roles of the conversion keep the record of the role
+    each of them was provided by - see owner().  The membership tests of
+    the parts - `parts in module_utils` - keep working as for a plain
+    list."""
+
+    def __init__(self, parts_roles=None):
+        super().__init__()
+        # maps the parts of each utility file - as a tuple - to the name
+        # of the role which provided it, or to None for the parts which
+        # no single role owns: the shared module_utils sub-directories
+        self.parts_roles = parts_roles if parts_roles is not None else {}
+
+    def owner(self, parts):
+        """Return the name of the role which provided the given
+        module_utils parts - a list of the name components of a utility
+        file - or None when no single role owns them: the shared
+        module_utils sub-directories, or parts which are not in the
+        inventory at all."""
+        return self.parts_roles.get(tuple(parts))
+
+
+def gather_module_utils_parts(module_utils_dir, roles=()):
+    """Walk the module_utils of the converted collection at
+    module_utils_dir and return the parts of each utility file - the
+    name components of its path below module_utils_dir, with the
+    __init__ component dropped - as a ModuleUtilsParts list, which
+    retains the source-role ownership of each part: a part whose first
+    component is one of roles - the names of the roles of this
+    conversion in the collection - was provided by that role, from its
+    flat module_utils files, relocated to its role-specific directory;
+    every other part was provided by the module_utils sub-directories
+    of the roles, which are relocated to the shared collection
+    module_utils, and is owned by no single role."""
+    module_utils = ModuleUtilsParts()
     if module_utils_dir.is_dir():
         for root, dirs, files in os.walk(module_utils_dir):
             for filename in files:
@@ -841,6 +2219,13 @@ def gather_module_utils_parts(module_utils_dir):
                 if parts[-1] == b"__init__":
                     del parts[-1]
                 module_utils.append(parts)
+                # retain the ownership: the first component names one of
+                # the roles of the conversion for a role-specific part,
+                # and a shared sub-directory otherwise
+                owner = (
+                    parts[0] if parts and parts[0].decode("utf-8") in roles else None
+                )
+                module_utils.parts_roles[tuple(parts)] = owner
     return module_utils
 
 
@@ -848,7 +2233,42 @@ def import_replace(match):
     """
     If 'import ansible.module_utils.something ...' matches,
     'import ansible_collections.NAMESPACE.COLLECTION.plugins.module_utils.something ...'
-    is returned to replace.
+    is returned to replace.  Each clause of a comma-separated import is
+    resolved independently against the utility inventory - the clauses
+    which are not ansible.module_utils module paths, e.g. the `os` of
+    `import os, ansible.module_utils.util0 as util`, are left unchanged -
+    and a multiline import, spread over several lines by backslash line
+    continuations, is parsed as one complete statement.  An import
+    without an alias stays without an alias, whether the module is in
+    the module_utils of the role being converted, or in the module_utils
+    of another role of the collection, referenced by its role-qualified
+    path: the import binds the top-level collection package, and the
+    rewrite recorded for the subsequent references to the original
+    module path is the collection module path, which the references
+    resolve through - the paths are distinct, so the references of
+    several such imports cannot collide, unlike aliases derived from the
+    basenames of the modules.  A bare module name is resolved against
+    the module_utils of the role being converted first - see
+    gather_module_utils_parts, which retains the ownership of each part:
+    a bare name is qualified with the role only when the source role
+    contains the corresponding flat module_utils .py file, which is
+    relocated to its role-specific directory of the collection, and a
+    bare name which the role provides neither as a flat .py file nor as
+    a module_utils sub-directory is left unchanged, so that it is not
+    resolved against a utility of another role by its bare name - an
+    external ansible.module_utils module keeps its original path - the
+    module_utils of another role are referenced only explicitly, by
+    their role-qualified dotted path, which is resolved against the
+    whole inventory of the converted tree.  A trailing comment is not an
+    alias: it is preserved in the returned import, and an import with a
+    comment but without an alias is recorded like an unaliased import,
+    so that the later uses of the module path are updated.  Explicitly
+    aliased imports are not recorded in the additional rewrites, so that
+    their ` as alias` parts are preserved unchanged - instead, the alias
+    is recorded with the original and the collection module paths, so
+    that the references to the module which are within the scope of the
+    alias are rewritten to the alias - the only name an aliased import
+    binds - see _rewrite_alias_scope.
     """
     _src_path = config["src_path"]
     _namespace = config["namespace"]
@@ -856,48 +2276,130 @@ def import_replace(match):
     _role = config["role"]
     _module_utils = config["module_utils"]
     _additional_rewrites = config["additional_rewrites"]
-    _module_utils_dir = config["module_utils_dir"]
-    parts = match.group(3).split(b".")
-    match_group3 = match.group(3)
-    src_module_path = _src_path / "module_utils" / match.group(3).decode("utf-8")
-    dest_module_path0 = _module_utils_dir / match.group(3).decode("utf-8")
-    dest_module_path1 = _module_utils_dir / _role
-    if len(parts) == 1:
-        if not src_module_path.is_dir() and (
-            dest_module_path0.is_dir() or dest_module_path1.is_dir()
-        ):
-            match_group3 = (_role + "." + match.group(3).decode("utf-8")).encode()
-            parts = match_group3.split(b".")
-    if parts in _module_utils:
-        if match.group(1) == b"import" and match.group(4) == b"":
-            _additional_rewrites.append(parts)
-            if src_module_path.exists() or Path(str(src_module_path) + ".py").exists():
-                return b"import ansible_collections.%s.%s.plugins.module_utils.%s%s" % (
-                    bytes(_namespace, "utf-8"),
-                    bytes(_collection, "utf-8"),
-                    match_group3,
-                    match.group(5),
-                )
-            else:
-                return (
-                    b"import ansible_collections.%s.%s.plugins.module_utils.%s as %s%s"
-                    % (
-                        bytes(_namespace, "utf-8"),
-                        bytes(_collection, "utf-8"),
-                        match_group3,
-                        parts[-1],
-                        match.group(5),
-                    )
-                )
-        return b"%s ansible_collections.%s.%s.plugins.module_utils.%s%s%s" % (
-            match.group(1),
+    # the clause list of the import statement: the module paths, with
+    # their optional ` as alias` parts, separated by commas, possibly
+    # spread over several lines by backslash line continuations, and
+    # the trailing comment, which is not part of the statement
+    clauses_text = match.group(2)
+    comment = match.group(3)
+    if comment is None:
+        comment = b""
+    else:
+        # the whitespace which separated the comment from the clause
+        # list is at the end of the clause list - use it to separate the
+        # comment from the last clause of the rewritten import
+        stripped_len = len(clauses_text.rstrip(b" \t\r"))
+        sep = clauses_text[stripped_len:]
+        if sep:
+            comment = sep + comment
+        clauses_text = clauses_text[:stripped_len]
+    # the backslash line continuations are joined, so that the whole
+    # multiline statement is parsed as one
+    clauses_text = re.sub(rb"\\\r?\n", b" ", clauses_text)
+    new_clauses = []
+    changed = False
+    for clause in clauses_text.split(b","):
+        clause = clause.strip()
+        if not clause.startswith(b"ansible.module_utils."):
+            # not an ansible.module_utils module path - e.g. the `os` of
+            # `import os, ansible.module_utils.util0 as util`, or a name
+            # of a from-import, whose `import` keyword matched - left
+            # unchanged
+            new_clauses.append(clause)
+            continue
+        # the module path, and the rest of the clause after it: an
+        # actual ` as alias` part, or anything else which may follow the
+        # module path - preserved verbatim in the rewritten clause
+        tokens = clause.split(None, 1)
+        module_path = tokens[0]
+        rest = tokens[1] if len(tokens) > 1 else b""
+        # the module path below the ansible.module_utils. prefix, which
+        # is resolved against the utility inventory
+        prefix_len = len(b"ansible.module_utils.")
+        util_path = module_path[prefix_len:]
+        match_group3 = util_path
+        parts = util_path.split(b".")
+        if len(parts) == 1:
+            # A bare module name is resolved against the module_utils of
+            # the role being converted first - see
+            # gather_module_utils_parts, which retains the ownership of
+            # each part: a flat utility file of the role is relocated to
+            # its role-specific directory of the collection, so the name
+            # is qualified with the role - a name which the role does
+            # not provide is left unchanged, so that it is not resolved
+            # against a utility of another role by its bare name; the
+            # module_utils of another role are referenced only
+            # explicitly, by their role-qualified dotted path, which the
+            # inventory check below resolves against the whole
+            # inventory.  A sub-directory of the module_utils of the
+            # role is relocated to the shared collection module_utils,
+            # and keeps its bare name.
+            src_module_path = _src_path / "module_utils" / util_path.decode("utf-8")
+            if not src_module_path.is_dir():
+                if not Path(str(src_module_path) + ".py").exists():
+                    # the role provides neither a flat .py file nor a
+                    # sub-directory of that name - an external
+                    # ansible.module_utils module, or a name the source
+                    # role does not use at all - left unchanged
+                    new_clauses.append(clause)
+                    continue
+                match_group3 = (_role + "." + util_path.decode("utf-8")).encode()
+                parts = match_group3.split(b".")
+        if parts not in _module_utils:
+            # the clause does not resolve - an external
+            # ansible.module_utils module, or a module of another role
+            # referenced by its bare name - left unchanged
+            new_clauses.append(clause)
+            continue
+        # the rest of the clause after the module path: an actual
+        # ` as alias` part - a comment is not part of it, it is captured
+        # separately above - and is not an alias when it does not match
+        alias_match = IMPORT_ALIAS_RE.match(rest) if rest else None
+        coll_module_path = b"ansible_collections.%s.%s.plugins.module_utils.%s" % (
             bytes(_namespace, "utf-8"),
             bytes(_collection, "utf-8"),
             match_group3,
-            match.group(4),
-            match.group(5),
         )
-    return match.group(0)
+        if alias_match is None:
+            # an import without an alias - it stays without an alias,
+            # whether the module is in the module_utils of the role being
+            # converted, or in the module_utils of another role of the
+            # collection, referenced by its role-qualified path: the
+            # import binds the top-level collection package, and the
+            # qualified references to the original module path are
+            # rewritten to the collection module path, which they
+            # resolve through - the paths are distinct, so the
+            # references of several such imports cannot collide, unlike
+            # aliases derived from the basenames of the modules.
+            # Retain the original import path, and the name which the
+            # rewritten import binds, so that the subsequent references
+            # to the original module path can be rewritten to a name
+            # they resolve through - see rewrite_plugin_imports.
+            _additional_rewrites.append(
+                (b"ansible.module_utils.%s" % util_path, coll_module_path)
+            )
+        else:
+            # an explicitly aliased import - its ` as alias` part is
+            # preserved unchanged, and the references to its module
+            # which are within the scope of the alias are rewritten to
+            # the alias - the only name an aliased import binds - see
+            # rewrite_plugin_imports and _rewrite_alias_scope
+            config["alias_rewrites"].append(
+                (
+                    b"ansible.module_utils.%s" % util_path,
+                    coll_module_path,
+                    alias_match.group(1),
+                )
+            )
+        new_clauses.append(coll_module_path + (b" " + rest if rest else b""))
+        changed = True
+    if not changed:
+        # no clause was resolved - an import of the modules of another
+        # package, or a from-import, whose `import` keyword matched, or
+        # an import of external ansible.module_utils modules - left
+        # unchanged
+        return match.group(0)
+    return b"%s %s%s" % (match.group(1), b", ".join(new_clauses), comment)
 
 
 def get_candidates(parts3, parts5):
@@ -912,6 +2414,189 @@ def get_candidates(parts3, parts5):
     from_file1 = Path(str(from_file1) + ".py")
     lfrom_file1 = Path(str(from_file1).lower())
     return from_file0, lfrom_file0, from_file1, lfrom_file1
+
+
+def _module_util_pkg(util_name):
+    """Return the collection package which util_name - a name of the
+    import list of a root-level `from ansible.module_utils import ...`
+    import of a plugin of the source role being converted - is resolved
+    to:
+    - the role-specific collection package
+      ansible_collections.NAMESPACE.COLLECTION.plugins.module_utils.ROLE,
+      if util_name is a utility file directly in the module_utils dir of
+      the role, copied to plugins/module_utils/ROLE/util_name
+    - the shared collection module_utils package
+      ansible_collections.NAMESPACE.COLLECTION.plugins.module_utils, if
+      util_name is a module_utils sub-directory of the role, copied to
+      plugins/module_utils/util_name, which is shared by the roles of
+      the collection
+    - None otherwise: util_name is an external ansible.module_utils
+      utility (e.g. basic), which is imported from the original path
+    The delimiters of the import list, and the alias of an aliased name,
+    are not part of the name - they are removed before the name is
+    matched against the module_utils of the role."""
+    _src_path = config["src_path"]
+    _role = config["role"]
+    _module_utils = config["module_utils"]
+    # the alias of an aliased name, and the delimiters of the import
+    # list, are not part of the name
+    util_name = util_name.split(b" as ")[0].strip(b" \t\r\n,()")
+    if not util_name:
+        return None
+    name_parts = util_name.split(b".")
+    src_module_path = _src_path / "module_utils" / util_name.decode("utf-8")
+    if not src_module_path.is_dir() and Path(str(src_module_path) + ".py").exists():
+        # a utility file directly in the module_utils dir of the role,
+        # copied to plugins/module_utils/ROLE/util_name
+        if [bytes(_role, "utf-8")] + name_parts in _module_utils:
+            return b"ansible_collections.%s.%s.plugins.module_utils.%s" % (
+                bytes(config["namespace"], "utf-8"),
+                bytes(config["collection"], "utf-8"),
+                bytes(_role, "utf-8"),
+            )
+    if src_module_path.is_dir() and name_parts in _module_utils:
+        # a module_utils sub-directory of the role, copied to
+        # plugins/module_utils/util_name, which is shared by the roles
+        # of the collection
+        return b"ansible_collections.%s.%s.plugins.module_utils" % (
+            bytes(config["namespace"], "utf-8"),
+            bytes(config["collection"], "utf-8"),
+        )
+    return None
+
+
+def root_from_replace(match):
+    """Rewrite a root-level `from ansible.module_utils import ...` import.
+    Each name of the complete import list is resolved independently - the
+    parenthesized form, possibly spanning several lines, the backslash
+    line continuations of the bare form, and the aliases, are supported -
+    and the names are grouped in the source order: only
+    the adjacent names which are resolved to the same package are grouped
+    in one import, so that the imports are emitted in the source order of
+    the names - `from ... import a, b` binds a and b in the source order,
+    so a rewrite which regrouped all the names by their package could
+    reorder them and change the binding, e.g. of a repeated alias: a
+    utility file directly in the module_utils dir of the source role
+    being converted is imported from the role-specific collection
+    package, a module_utils sub-directory of the role is imported from
+    the shared collection module_utils package, while the external
+    ansible.module_utils names (e.g. basic) are kept on the original
+    path:
+      from ansible.module_utils import basic, util0, pkg0
+    becomes
+      from ansible.module_utils import basic
+      from ansible_collections.NAMESPACE.COLLECTION.plugins.module_utils.ROLE import util0
+      from ansible_collections.NAMESPACE.COLLECTION.plugins.module_utils import pkg0
+    An import whose names are all external is left unchanged, and an
+    import whose names are all resolved to the same collection package
+    is rewritten with the original import list preserved verbatim - only
+    the module path is rewritten.
+
+    Legend:
+    - group1 - from
+    - group2 - ansible.module_utils
+    - group3 - the import list - the names, the commas, the aliases, the
+      parentheses of the parenthesized form, and the backslash line
+      continuations of the bare form - the closing parenthesis of the
+      parenthesized form is located outside comments, so that all the
+      names are captured, including those after a comment which
+      contains a closing parenthesis, and the comments inside the list
+      are removed before the names are separated, so that a comma
+      inside a comment does not separate the names, and the text of a
+      comment is never treated as an imported name
+    - group4 - trailing comment if any
+    """
+    import_list = match.group(3)
+    comment = match.group(4)
+    if comment is None:
+        comment = b""
+    # parse the import list, name by name - the parentheses of the
+    # parenthesized form are not part of the names
+    names_list = import_list
+    if names_list.startswith(b"("):
+        names_list = names_list[1:]
+        if names_list.endswith(b")"):
+            names_list = names_list[:-1]
+    # a `#` starts a comment anywhere in an import list - also inside
+    # the parenthesized form: the comments are removed first, so that
+    # the names are separated only on the commas of the list - the
+    # syntactic separator tokens - and never on the commas inside a
+    # comment - e.g. a comment `Note, not another import` must not be
+    # treated as an imported name
+    names_list = b"\n".join(line.split(b"#")[0] for line in names_list.split(b"\n"))
+    # a backslash at the end of a line continues the import list on the
+    # next line - the continuations are joined, so that the whole
+    # multiline statement is parsed as one
+    names_list = re.sub(rb"\\\r?\n", b"", names_list)
+    # the names are grouped in the source order: only the adjacent names
+    # which are resolved to the same package are grouped in one import -
+    # `from ... import a, b` binds a and b in the source order, so the
+    # rewritten imports are emitted in the source order of the names:
+    # regrouping all the names by their package, in a fixed package
+    # order, could reorder them and change the binding - e.g. a repeated
+    # alias would bind the name of a different import than in the source
+    runs = []
+    for item in names_list.split(b","):
+        # an item may be spread over several lines - the newlines of the
+        # parenthesized form - and may have an alias: the whitespace
+        # around the name and its alias is not part of it, and the item,
+        # including its alias, is preserved verbatim in the rewritten
+        # import
+        name = b" ".join(item.split())
+        if not name:
+            continue
+        dest_pkg = _module_util_pkg(name)
+        if dest_pkg is None:
+            # an external ansible.module_utils utility (e.g. basic) - it
+            # is imported from the original path
+            dest_pkg = match.group(2)
+        if runs and runs[-1][0] == dest_pkg:
+            runs[-1][1].append(name)
+        else:
+            runs.append((dest_pkg, [name]))
+    if all(pkg == match.group(2) for pkg, names in runs):
+        # all the names are external - leave the import unchanged
+        return match.group(0)
+    if len(runs) == 1:
+        # all the names are resolved to the same collection package -
+        # only the module path is rewritten, and the original import list
+        # is preserved verbatim
+        return b"%s %s import %s%s" % (
+            match.group(1),
+            runs[0][0],
+            import_list,
+            comment,
+        )
+    # the names are resolved to several packages - the import is split in
+    # several imports, one per run of adjacent names resolved to the same
+    # package, in the source order of the names - the import may be
+    # inside an indented block, and the original indentation is used for
+    # the subsequent imports
+    match_start = match.start()
+    line_start = match.string.rfind(b"\n", 0, match_start) + 1
+    indent = match.string[line_start:match_start]
+    if comment and not comment[0:1].isspace():
+        # the whitespace which separated the comment from the last name is
+        # at the end of the import list (the bare form) - use it to
+        # separate the comment from the last name of the rewritten import
+        stripped_len = len(import_list.rstrip(b" \t\r"))
+        sep = import_list[stripped_len:]
+        comment = (sep if sep else b" ") + comment
+    imports = [
+        b"%s %s import %s" % (match.group(1), pkg, b", ".join(names))
+        for pkg, names in runs
+    ]
+    if indent.strip():
+        # the text in front of the import is not an indentation, but a
+        # one-line suite prefix, like `def load(): `, or another
+        # statement in front of the import on the same line - the split
+        # imports are joined into the same statement list, so that the
+        # original one-line suite is preserved: joining them with the
+        # prefix, like for an indentation, would emit the prefix once per
+        # import - e.g. a duplicate function definition - and drop the
+        # imports of all but the last split import
+        return b"; ".join(imports) + comment
+    return (b"\n%s" % indent).join(imports) + comment
 
 
 def from_replace(match):
@@ -932,10 +2617,48 @@ def from_replace(match):
     'from ansible_collections.NAMESPACE.COLLECTION.plugins.module_utils.ROLE.subdir.something import (\n'
     is returned to replace.
 
+    case 3:
+    The root-level `from ansible.module_utils import ...` imports (no
+    module path after ansible.module_utils) are not matched by FROM_RE,
+    which requires a module path, and are not handled here: each name of
+    their import list is resolved independently by root_from_replace,
+    which is applied to the files before from_replace and keeps the sole
+    responsibility for the root-level imports - see
+    rewrite_plugin_imports.  This is what keeps a name of a root-level
+    import list which resolves to an external ansible utility in the
+    source - e.g. basic - from being redirected to the collection
+    module_utils by from_replace, even when a module_utils
+    sub-directory of the same name, provided by another role of the
+    collection, is present in the converted tree.
+
+    case 4:
+    A dotted import is resolved against the module_utils of the role
+    being converted first - see gather_module_utils_parts, which
+    retains the ownership of each part: a bare module name is qualified
+    with the role only when the source role contains the corresponding
+    flat module_utils .py file, and a bare name which the role provides
+    neither as a flat .py file nor as a module_utils sub-directory is
+    left unchanged, so that it is not resolved against a utility of
+    another role by its bare name - an external ansible.module_utils
+    module keeps its original path, even when a module_utils
+    sub-directory of the same name, provided by another role of the
+    collection, is present in the converted tree, and a name of the
+    import list which matches a module_utils part of the converted tree
+    does not redirect the module path to the collection; the
+    module_utils of another role are referenced only explicitly, by
+    their role-qualified dotted path, which is resolved against the
+    whole inventory of the converted tree, preserving the reference.  A
+    bare name which is a sub-directory of the module_utils of the role
+    keeps its bare name: the sub-directories are relocated to the
+    shared collection module_utils.  This is what keeps a dotted import
+    of an external ansible utility - e.g. basic - in the source, even
+    when a module_utils sub-directory of the same name, provided by
+    another role of the collection, is present in the converted tree.
+
     Legend:
     - group1 - from
-    - group2 - ansible.module_utils
-    - group3 - name if any
+    - group2 - ansible.module_utils.
+    - group3 - name
     - group4 - ( if any
     - group5 - identifier
     """
@@ -944,11 +2667,9 @@ def from_replace(match):
     _collection = config["collection"]
     _role = config["role"]
     _module_utils = config["module_utils"]
-    _module_utils_dir = config["module_utils_dir"]
-    try:
-        parts3 = match.group(3).split(b".")
-    except AttributeError:
-        parts3 = []
+    # FROM_RE requires a module path after ansible.module_utils - group3
+    # is always present - see case 3 above
+    parts3 = match.group(3).split(b".")
     try:
         parts5 = match.group(5).split(b".")
     except AttributeError:
@@ -959,12 +2680,29 @@ def from_replace(match):
     # If latter, match.group(3) has to be converted to b'ROLE.module'.
     match_group3 = match.group(3)
     if len(parts3) == 1:
+        # A bare module name is resolved against the module_utils of the
+        # role being converted first - see gather_module_utils_parts,
+        # which retains the ownership of each part: a flat utility file
+        # of the role is relocated to its role-specific directory of the
+        # collection, so the name is qualified with the role - a name
+        # which the role does not provide is left unchanged, so that it
+        # is not resolved against a utility of another role by its bare
+        # name; the module_utils of another role are referenced only
+        # explicitly, by their role-qualified dotted path, which the
+        # checks below resolve against the whole inventory.  A
+        # sub-directory of the module_utils of the role is relocated to
+        # the shared collection module_utils, and keeps its bare name.
         src_module_path = _src_path / "module_utils" / match.group(3).decode("utf-8")
-        dest_module_path0 = _module_utils_dir / match.group(3).decode("utf-8")
-        dest_module_path1 = _module_utils_dir / _role
-        if not src_module_path.is_dir() and (
-            dest_module_path0.is_dir() or dest_module_path1.is_dir()
-        ):
+        if not src_module_path.is_dir():
+            if not Path(str(src_module_path) + ".py").exists():
+                # the role provides neither a flat .py file nor a
+                # sub-directory of that name - an external
+                # ansible.module_utils module, or a name the source role
+                # does not use at all - the import is left unchanged: a
+                # name of its import list which matches a module_utils
+                # part of the converted tree must not redirect the
+                # module path to the collection
+                return match.group(0)
             match_group3 = (_role + "." + match.group(3).decode("utf-8")).encode()
             parts3 = match_group3.split(b".")
     if parts3 in _module_utils:
@@ -1006,38 +2744,6 @@ def from_replace(match):
         from_file0, lfrom_file0, from_file1, lfrom_file1 = get_candidates(
             parts3, parts5
         )
-        if parts3:
-            if (
-                from_file0.is_file()
-                or from_file1.is_file()
-                or lfrom_file0.is_file()
-                or lfrom_file1.is_file()
-            ):
-                return (
-                    b"%s ansible_collections.%s.%s.plugins.module_utils.%s import %s%s%s"
-                    % (
-                        match.group(1),
-                        bytes(_namespace, "utf-8"),
-                        bytes(_collection, "utf-8"),
-                        match.group(3),
-                        match.group(4),
-                        match.group(5),
-                        match.group(6),
-                    )
-                )
-            else:
-                return (
-                    b"%s ansible_collections.%s.%s.plugins.module_utils.%s.__init__ import %s%s%s"
-                    % (
-                        match.group(1),
-                        bytes(_namespace, "utf-8"),
-                        bytes(_collection, "utf-8"),
-                        match.group(3),
-                        match.group(4),
-                        match.group(5),
-                        match.group(6),
-                    )
-                )
         if (
             from_file0.is_file()
             or from_file1.is_file()
@@ -1045,11 +2751,12 @@ def from_replace(match):
             or lfrom_file1.is_file()
         ):
             return (
-                b"%s ansible_collections.%s.%s.plugins.module_utils import %s%s%s"
+                b"%s ansible_collections.%s.%s.plugins.module_utils.%s import %s%s%s"
                 % (
                     match.group(1),
                     bytes(_namespace, "utf-8"),
                     bytes(_collection, "utf-8"),
+                    match.group(3),
                     match.group(4),
                     match.group(5),
                     match.group(6),
@@ -1057,11 +2764,12 @@ def from_replace(match):
             )
         else:
             return (
-                b"%s ansible_collections.%s.%s.plugins.module_utils.__init__ import %s%s%s"
+                b"%s ansible_collections.%s.%s.plugins.module_utils.%s.__init__ import %s%s%s"
                 % (
                     match.group(1),
                     bytes(_namespace, "utf-8"),
                     bytes(_collection, "utf-8"),
+                    match.group(3),
                     match.group(4),
                     match.group(5),
                     match.group(6),
@@ -1450,7 +3158,6 @@ def role2collection():
     roles_dir = dest_path / "roles"
     tests_dir = tests_dest_path / "tests"
     plugin_dir = dest_path / "plugins"
-    modules_dir = plugin_dir / "modules"
     module_utils_dir = plugin_dir / "module_utils"
     docs_dir = dest_path / "docs"
     meta_dir = dest_path / "meta"
@@ -1489,7 +3196,7 @@ def role2collection():
         "subrole_prefix": subrole_prefix,
         "replace_dot": replace_dot,
         # get role modules - will need to find and convert these to use FQCN
-        "role_modules": get_role_modules(src_path),
+        "role_modules": get_fqcn_role_modules(src_path),
         "src_owner": src_owner,
         "top_dir": current_dest,
         "extra_mapping_src_owner": extra_mapping_src_owner,
@@ -1679,57 +3386,36 @@ def role2collection():
     # If plugin is in SUBDIR (currently, just module_utils),
     #   module_utils/*.py are to dest_path/plugins/module_utils/ROLE/*.py
     #   module_utils/subdir/*.py are to dest_path/plugins/module_utils/subdir/*.py
-    SUBDIR = ("module_utils",)
-    for plugin in PLUGINS:
-        src = src_path / plugin
-        plugin_name = dir_to_plugin(plugin)
-        if not src.is_dir():
-            continue
-        if plugin in SUBDIR:
-            for sr in src.iterdir():
-                if sr.is_dir():
-                    # If src/sr is a directory, copy it to the dest
-                    dest = plugin_dir / plugin_name / sr.name
-                    logging.info(f"Copying plugin {sr} to {dest}")
-                    lsr_copytree(sr, dest)
-                else:
-                    # Otherwise, copy it to the plugins/plugin_name/ROLE
-                    dest = plugin_dir / plugin_name / new_role
-                    dest.mkdir(parents=True, exist_ok=True)
-                    logging.info(f"Copying plugin {sr} to {dest}")
-                    copy2(sr, dest, follow_symlinks=False)
-        else:
-            dest = plugin_dir / plugin_name
-            logging.info(f"Copying plugin {src} to {dest}")
-            lsr_copytree(src, dest)
+    # The plugins of the sub-roles are converted to top-level plugins in the
+    # collection too - see below.
+    # copied_plugins is used to detect collisions between plugins with the
+    # same name but different content, copied from different roles.
+    # shared_plugin_content records the original content of the plugins used
+    # with the same content by several roles, keyed by the resolved target
+    # of each file - the recording is done by the import rewriting below,
+    # at its first encounter with each file - see rewrite_plugin_imports.
+    # converted_plugins holds (source role path, collection role name,
+    # destination plugin files) tuples for the main role and the sub-roles,
+    # used to rewrite the python imports in the plugin files below.
+    # plugin_roles holds, for the import rewriting below, the resolved
+    # targets - see _plugin_file_key - of the destination plugin files
+    # processed so far and the roles they were rewritten for, so that a
+    # symlink and its target share one ownership record - used to report
+    # a conflict when a plugin shared by several roles is converted
+    # differently for them - see rewrite_plugin_imports.
+    copied_plugins = {}
+    shared_plugin_content = {}
+    plugin_roles = {}
+    converted_plugins = [
+        (
+            src_path,
+            new_role,
+            convert_role_plugins(src_path, dest_path, new_role, copied_plugins),
+        )
+    ]
 
     # Convert symlinks in tests plugin directories to point to collection plugins.
-    convert_tests_plugin_symlinks(tests_dir / new_role, new_role, dest_path)
-
-    # Update the python codes which import modules in plugins/{modules,modules_dir}.
-    config["module_utils"] = gather_module_utils_parts(module_utils_dir)
-    additional_rewrites = []
-    config["additional_rewrites"] = additional_rewrites
-    for rewrite_dir in (module_utils_dir, modules_dir):
-        if rewrite_dir.is_dir():
-            for root, dirs, files in os.walk(rewrite_dir):
-                for filename in files:
-                    if os.path.splitext(filename)[1] != ".py":
-                        continue
-                    full_path = Path(root) / filename
-                    text = full_path.read_bytes()
-                    new_text = IMPORT_RE.sub(import_replace, text)
-                    new_text = FROM_RE.sub(from_replace, new_text)
-                    for rewrite in additional_rewrites:
-                        pattern = re.compile(
-                            re.escape(rb"ansible.module_utils.%s" % b".".join(rewrite))
-                        )
-                        new_text = pattern.sub(rewrite[-1], new_text)
-
-                    if text != new_text:
-                        logging.info("Rewriting imports for {}".format(full_path))
-                        full_path.write_bytes(new_text)
-                        additional_rewrites[:] = []
+    convert_tests_plugin_symlinks(tests_dir / new_role, new_role, dest_path, src_path)
 
     # ==============================================================================
 
@@ -1744,14 +3430,32 @@ def role2collection():
             # Copying sub-roles to the roles dir and its tests and README are also
             # handled in the same way as the parent role's are.
             if extra.name == "roles":
-                for sr in extra.iterdir():
+                for sr in sorted(extra.iterdir()):
                     # If a role name contains '.', replace it with replace_dot
                     # convert nested subroles to prefix name with subrole_prefix.
                     dr = sr.name.replace(".", replace_dot)
                     if subrole_prefix and not dr.startswith(subrole_prefix):
                         dr = subrole_prefix + dr
+                    # The tasks of the sub-role are qualified against the
+                    # modules of the sub-role and those of the main role -
+                    # not those of the other sub-roles, which may never
+                    # load - see get_fqcn_role_modules
+                    subrole_transformer_args = dict(transformer_args)
+                    subrole_transformer_args["role_modules"] = get_fqcn_role_modules(
+                        src_path, sr
+                    )
                     copy_tree_with_replace(
-                        sr, dest_path, dr, dr, ROLE_DIRS, transformer_args
+                        sr, dest_path, dr, dr, ROLE_DIRS, subrole_transformer_args
+                    )
+                    # Convert the plugins in the legacy role plugin directories
+                    # (library, filter_plugins, test_plugins, etc.) of the
+                    # sub-role to top-level plugins in the collection.
+                    converted_plugins.append(
+                        (
+                            sr,
+                            dr,
+                            convert_role_plugins(sr, dest_path, dr, copied_plugins),
+                        )
                     )
                     # copy tests dir to dest_path/"tests"
                     copy_tree_with_replace(
@@ -1760,7 +3464,7 @@ def role2collection():
                         dr,
                         dr,
                         TESTS,
-                        transformer_args,
+                        subrole_transformer_args,
                         isrole=False,
                         ignoreme=[
                             "artifacts",
@@ -1770,7 +3474,7 @@ def role2collection():
                         ],
                     )
                     # Convert symlinks in tests plugin directories to point to collection plugins.
-                    convert_tests_plugin_symlinks(tests_dir / dr, dr, dest_path)
+                    convert_tests_plugin_symlinks(tests_dir / dr, dr, dest_path, sr)
                     # remove symlinks in the tests/new_role.
                     removeme = ["library", "modules", "module_utils", "roles"]
                     cleanup_symlinks(tests_dir / dr, dr, removeme)
@@ -1821,6 +3525,18 @@ def role2collection():
             if do_copy:
                 logging.info(f"Copying extra {extra} to {dest}")
                 copy2(extra, dest, follow_symlinks=False)
+
+    # Update the python codes which import modules in plugins/{modules,modules_dir}.
+    # This is done after the sub-roles are converted, so that the module_utils
+    # of the sub-roles, copied to the top-level plugins directory, are also
+    # taken into account when rewriting the imports of the plugin files.
+    config["module_utils"] = gather_module_utils_parts(
+        module_utils_dir, [plugin_role for _, plugin_role, _ in converted_plugins]
+    )
+    for plugin_src, plugin_role, plugin_files in converted_plugins:
+        rewrite_plugin_imports(
+            plugin_files, plugin_src, plugin_role, shared_plugin_content, plugin_roles
+        )
 
     dest = dest_path / "docs" / new_role
     if dest.is_dir():

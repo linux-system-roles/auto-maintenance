@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """unit tests for lsr_role2collection"""
 
+import inspect
 import os
-import re
 import shutil
+import subprocess
+import sys
 import tempfile
 import textwrap
 from io import StringIO
@@ -12,13 +14,22 @@ import unittest
 
 from lsr_role2collection import (
     add_subrole_mappings,
+    convert_role_plugins,
+    convert_tests_plugin_symlinks,
     file_replace,
     copy_tree_with_replace,
+    get_fqcn_role_modules,
     import_replace,
     from_replace,
+    root_from_replace,
     gather_module_utils_parts,
     add_rolename,
     config,
+    rewrite_plugin_imports,
+    IMPORT_RE,
+    ROOT_FROM_RE,
+    FROM_RE,
+    LSRFileTransformer,
     LSRFileTransformerBase,
 )
 
@@ -95,6 +106,3210 @@ class LSRRole2Collection(unittest.TestCase):
                         },
                     },
                 ],
+            )
+
+    def test_get_fqcn_role_modules(self):
+        """Get the modules eligible for the FQCN qualification of the
+        task action keys: for the main role, its own modules only - an
+        optional sub-role may never load, so a bare action name in the
+        tasks of the main role, which may resolve to an Ansible builtin
+        there, must not be qualified to the plugin of a sub-role; for a
+        sub-role, its own modules and those of the main role - both are
+        on its module path, since a sub-role runs only from within the
+        main role. The inventory includes the modules whose names are
+        Ansible task keywords (e.g. name) or legacy with_* loop
+        keywords - such a module is excluded only when the direct task
+        keys are checked, in task_cb, while its module reference in the
+        value of `action` or `local_action` remains eligible. The
+        standalone action plugins of action_plugins/ - with no matching
+        library module - are included as well."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            role_path = Path(tmpdir) / "metrics"
+            library_path = role_path / "library"
+            library_path.mkdir(parents=True)
+            (library_path / "mymod.py").touch()
+            action_plugins_path = role_path / "action_plugins"
+            action_plugins_path.mkdir()
+            (action_plugins_path / "act_only.py").touch()
+            (action_plugins_path / "__init__.py").touch()
+            subrole_path = role_path / "roles" / "pcp"
+            subrole_library = subrole_path / "library"
+            subrole_library.mkdir(parents=True)
+            for mod in ("name", "when", "with_items", "pcp_push"):
+                (subrole_library / (mod + ".py")).touch()
+            subrole_action_plugins = subrole_path / "action_plugins"
+            subrole_action_plugins.mkdir()
+            (subrole_action_plugins / "sub_act.py").touch()
+            # a task keyword name - included, like a library module named
+            # after a task keyword
+            (subrole_action_plugins / "vars.py").touch()
+            # a non-Python entry of action_plugins/ - not a standalone
+            # action plugin
+            (subrole_action_plugins / "data.json").touch()
+            # another sub-role - its modules are in the inventory of
+            # neither the main role nor the pcp sub-role
+            other_library = role_path / "roles" / "other" / "library"
+            other_library.mkdir(parents=True)
+            (other_library / "other_mod.py").touch()
+
+            # the main role: its own modules only, not those of its
+            # sub-roles
+            self.assertEqual(
+                get_fqcn_role_modules(role_path),
+                {"mymod", "act_only"},
+            )
+            # the sub-role: its own modules and those of the main role
+            self.assertEqual(
+                get_fqcn_role_modules(role_path, subrole_path),
+                {
+                    "mymod",
+                    "pcp_push",
+                    "act_only",
+                    "sub_act",
+                    "name",
+                    "when",
+                    "with_items",
+                    "vars",
+                },
+            )
+
+    def test_task_cb_subrole_module_policy(self):
+        """A bare action name is qualified only against the modules which
+        are guaranteed to be the source of the name at the runtime of
+        the legacy role: the tasks of the main role are qualified
+        against the modules of the main role only - an optional
+        sub-role may never load, and the bare name may resolve to an
+        Ansible builtin there - while the tasks of a sub-role, which
+        runs only from within the main role, are qualified against the
+        modules of the sub-role and those of the main role."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path = top / "metrics"
+            main_library = role_path / "library"
+            main_library.mkdir(parents=True)
+            (main_library / "mymod.py").touch()
+            subrole_path = role_path / "roles" / "pcp"
+            subrole_library = subrole_path / "library"
+            subrole_library.mkdir(parents=True)
+            (subrole_library / "pcp_push.py").touch()
+
+            main_tasks_path = top / "tasks_main.yml"
+            main_tasks_path.write_text(
+                "- name: run the module of the role\n"
+                "  mymod:\n"
+                "    arg: value\n"
+                "- name: use the module of the sub-role by its bare name\n"
+                "  pcp_push:\n"
+                "    arg: value\n"
+            )
+            sub_tasks_path = top / "tasks_sub.yml"
+            sub_tasks_path.write_text(
+                "- name: run the module of the sub-role\n"
+                "  pcp_push:\n"
+                "    arg: value\n"
+                "- name: use the module of the main role by its bare name\n"
+                "  mymod:\n"
+                "    arg: value\n"
+            )
+            # the tasks of the main role are qualified against its own
+            # modules; the tasks of the sub-role against its own modules
+            # and those of the main role - see get_fqcn_role_modules
+            for tasks_path, role_modules, subrole in (
+                (main_tasks_path, get_fqcn_role_modules(role_path), "metrics"),
+                (sub_tasks_path, get_fqcn_role_modules(role_path, subrole_path), "pcp"),
+            ):
+                transformer_args = {
+                    "namespace": namespace,
+                    "collection": collection_name,
+                    "prefix": prefixdot,
+                    "subrole_prefix": "",
+                    "replace_dot": "_",
+                    "role_modules": role_modules,
+                    "src_owner": "linux-system-roles",
+                    "top_dir": dest_path,
+                    "extra_mapping_src_owner": [],
+                    "extra_mapping_src_role": [],
+                    "extra_mapping_dest_prefix": [],
+                    "extra_mapping_dest_role": [],
+                }
+                lsrft = LSRFileTransformer(
+                    str(tasks_path), subrole, subrole, transformer_args
+                )
+                lsrft.run()
+                lsrft.outputfile = str(tasks_path)
+                lsrft.write()
+
+            # the tasks of the main role: its own module is qualified;
+            # the bare name of the sub-role module keeps the builtin
+            # resolution of the legacy role
+            self.assertEqual(
+                main_tasks_path.read_text(),
+                "- name: run the module of the role\n"
+                "  " + prefixdot + "mymod:\n"
+                "    arg: value\n"
+                "- name: use the module of the sub-role by its bare name\n"
+                "  pcp_push:\n"
+                "    arg: value\n",
+            )
+            # the tasks of the sub-role: both its own module and that of
+            # the main role are qualified
+            self.assertEqual(
+                sub_tasks_path.read_text(),
+                "- name: run the module of the sub-role\n"
+                "  " + prefixdot + "pcp_push:\n"
+                "    arg: value\n"
+                "- name: use the module of the main role by its bare name\n"
+                "  " + prefixdot + "mymod:\n"
+                "    arg: value\n",
+            )
+
+    def test_task_cb_action_keys_only(self):
+        """The FQCN qualification of the task action keys does not rename
+        the task keywords or labels: a sub-role module named `name` (or
+        `when`, `with_items`, ...) must not rename the `name:` label of a
+        task, while an ordinary module call such as `pcp_push` remains
+        eligible for the qualification."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            tasks_path = top / "tasks" / "main.yml"
+            tasks_path.parent.mkdir(parents=True)
+            tasks_path.write_text(
+                "- name: push data\n"
+                "  vars:\n"
+                "    myvar: hello\n"
+                '  when: myvar == "hello"\n'
+                "  with_items:\n"
+                "    - one\n"
+                "  pcp_push:\n"
+                '    arg: "{{ item }}"\n'
+                "- name: another task\n"
+                "  debug:\n"
+                '    msg: "{{ myvar }}"\n'
+            )
+            transformer_args = {
+                "namespace": namespace,
+                "collection": collection_name,
+                "prefix": prefixdot,
+                "subrole_prefix": "",
+                "replace_dot": "_",
+                # the role_modules hold the module inventory against
+                # which the tasks are qualified - for the tasks of a
+                # sub-role, as returned by get_fqcn_role_modules, which
+                # includes the keyword-named modules - to check that the
+                # task_cb guard excludes them from the direct-key
+                # qualification
+                "role_modules": {"name", "when", "vars", "with_items", "pcp_push"},
+                "src_owner": "linux-system-roles",
+                "top_dir": dest_path,
+                "extra_mapping_src_owner": [],
+                "extra_mapping_src_role": [],
+                "extra_mapping_dest_prefix": [],
+                "extra_mapping_dest_role": [],
+            }
+            lsrft = LSRFileTransformer(
+                str(tasks_path), "metrics", "metrics", transformer_args
+            )
+            lsrft.run()
+            lsrft.outputfile = str(tasks_path)
+            lsrft.write()
+            self.assertEqual(
+                tasks_path.read_text(),
+                "- name: push data\n"
+                "  vars:\n"
+                "    myvar: hello\n"
+                '  when: myvar == "hello"\n'
+                "  with_items:\n"
+                "    - one\n"
+                "  " + prefix + ".pcp_push:\n"
+                '    arg: "{{ item }}"\n'
+                "- name: another task\n"
+                "  debug:\n"
+                '    msg: "{{ myvar }}"\n',
+            )
+
+    def test_task_cb_action_local_action(self):
+        """The FQCN qualification of the task action keys also qualifies
+        the module name referenced in the value of the `action` and
+        `local_action` task keywords - in the forms supported by Ansible
+        - preserving the keyword and all the arguments: only the module
+        name, the first word of the value, or of the value of its
+        `module` entry for the dict form, is rewritten.  A module which
+        is not a module of the role or of its sub-roles is not
+        qualified, and neither is a value whose first word is a
+        template.  A module whose name is an Ansible task keyword - e.g.
+        a sub-role module named `name` - is qualified through the value
+        of `action` or `local_action` - the first word of the value is
+        the module reference, not a task key - while the `name:` label
+        of the tasks is not renamed."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            tasks_path = top / "tasks" / "main.yml"
+            tasks_path.parent.mkdir(parents=True)
+            tasks_path.write_text(
+                "- name: direct module key\n"
+                "  pcp_push:\n"
+                "    arg: value\n"
+                "- name: action keyword\n"
+                "  action: pcp_push src=a dest=b\n"
+                "- name: local_action keyword\n"
+                "  local_action: pcp_push src=a dest=b\n"
+                "- name: action keyword, dict form\n"
+                "  action:\n"
+                "    module: pcp_push\n"
+                "    src: a\n"
+                "- name: local_action keyword, dict form\n"
+                "  local_action:\n"
+                "    module: pcp_push\n"
+                "    src: a\n"
+                "- name: module with arguments in the module entry\n"
+                "  action:\n"
+                "    module: pcp_push src=a\n"
+                "    dest: b\n"
+                "- name: keyword-named module via action - qualified\n"
+                "  action: name src=a\n"
+                "- name: keyword-named module via local_action dict - qualified\n"
+                "  local_action:\n"
+                "    module: name\n"
+                "    src: a\n"
+                "- name: external module - not qualified\n"
+                "  action: command echo hi\n"
+                "- name: template first word - not qualified\n"
+                '  action: "{{ modname }} arg"\n'
+            )
+            transformer_args = {
+                "namespace": namespace,
+                "collection": collection_name,
+                "prefix": prefixdot,
+                "subrole_prefix": "",
+                "replace_dot": "_",
+                "role_modules": {"pcp_push", "name"},
+                "src_owner": "linux-system-roles",
+                "top_dir": dest_path,
+                "extra_mapping_src_owner": [],
+                "extra_mapping_src_role": [],
+                "extra_mapping_dest_prefix": [],
+                "extra_mapping_dest_role": [],
+            }
+            lsrft = LSRFileTransformer(
+                str(tasks_path), "metrics", "metrics", transformer_args
+            )
+            lsrft.run()
+            lsrft.outputfile = str(tasks_path)
+            lsrft.write()
+            self.assertEqual(
+                tasks_path.read_text(),
+                "- name: direct module key\n"
+                "  " + prefix + ".pcp_push:\n"
+                "    arg: value\n"
+                "- name: action keyword\n"
+                "  action: " + prefix + ".pcp_push src=a dest=b\n"
+                "- name: local_action keyword\n"
+                "  local_action: " + prefix + ".pcp_push src=a dest=b\n"
+                "- name: action keyword, dict form\n"
+                "  action:\n"
+                "    module: " + prefix + ".pcp_push\n"
+                "    src: a\n"
+                "- name: local_action keyword, dict form\n"
+                "  local_action:\n"
+                "    module: " + prefix + ".pcp_push\n"
+                "    src: a\n"
+                "- name: module with arguments in the module entry\n"
+                "  action:\n"
+                "    module: " + prefix + ".pcp_push src=a\n"
+                "    dest: b\n"
+                "- name: keyword-named module via action - qualified\n"
+                "  action: " + prefix + ".name src=a\n"
+                "- name: keyword-named module via local_action dict - qualified\n"
+                "  local_action:\n"
+                "    module: " + prefix + ".name\n"
+                "    src: a\n"
+                "- name: external module - not qualified\n"
+                "  action: command echo hi\n"
+                "- name: template first word - not qualified\n"
+                '  action: "{{ modname }} arg"\n',
+            )
+
+    def create_plugin_test_tree(self, top):
+        """Create a role with plugins, and a sub-role with plugins, in top.
+        Returns (role path, sub-role path)."""
+        role_path = top / "src" / "linux-system-roles" / "metrics"
+        subrole_path = role_path / "roles" / "pcp"
+        # main role plugins
+        library = role_path / "library"
+        library.mkdir(parents=True)
+        (library / "mainmod.py").write_text("# mainmod\n")
+        module_utils = role_path / "module_utils"
+        module_utils.mkdir()
+        (module_utils / "mainutil.py").write_text("# mainutil\n")
+        (module_utils / "maindir").mkdir()
+        (module_utils / "maindir" / "x.py").write_text("# x\n")
+        filter_plugins = role_path / "filter_plugins"
+        filter_plugins.mkdir()
+        (filter_plugins / "mainfilter.py").write_text("# mainfilter\n")
+        # sub-role plugins
+        library = subrole_path / "library"
+        library.mkdir(parents=True)
+        (library / "pcp_push.py").write_text("# pcp_push\n")
+        module_utils = subrole_path / "module_utils"
+        module_utils.mkdir()
+        (module_utils / "subutil.py").write_text("# subutil\n")
+        test_plugins = subrole_path / "test_plugins"
+        test_plugins.mkdir()
+        (test_plugins / "subtest.py").write_text("# subtest\n")
+        return role_path, subrole_path
+
+    @staticmethod
+    def convert_plugins(src, dest, new_role, copied_plugins, shared_content):
+        """Convert the plugins of the role at src to the collection at
+        dest, like role2collection does, with the dict in which the
+        original content of the plugins shared by several roles is
+        recorded.  The recording is done by the import rewriting - see
+        rewrite_plugin_imports - but it used to be done by the copy of
+        the plugins, which read each plugin file shared with another
+        role of the conversion - a plugin which is a symlink to a
+        sub-directory cannot be read as a file; shared_content is still
+        passed to the copy while it accepts it, so that the tests which
+        use this helper fail, with the error the copy raised for such a
+        symlink, if the recording - and the reading of the plugin files
+        - ever moves back into the copy path."""
+        args = [src, dest, new_role, copied_plugins]
+        if "shared_content" in inspect.signature(convert_role_plugins).parameters:
+            # the copy used to record the content - pass the dict to it
+            # while it still accepts it
+            args.append(shared_content)
+        return convert_role_plugins(*args)
+
+    def test_convert_role_plugins(self):
+        """Convert the plugins of a role and of a sub-role to top-level
+        collection plugins."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path, subrole_path = self.create_plugin_test_tree(top)
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            dest_base_dir.mkdir(parents=True)
+            plugins_dir = dest_base_dir / "plugins"
+            copied_plugins = {}
+            main_files = convert_role_plugins(
+                role_path, dest_base_dir, "metrics", copied_plugins
+            )
+            sub_files = convert_role_plugins(
+                subrole_path,
+                dest_base_dir,
+                "private_metrics_subrole_pcp",
+                copied_plugins,
+            )
+
+            self.assertEqual(
+                sorted(str(p.relative_to(plugins_dir)) for p in main_files),
+                [
+                    "filter/mainfilter.py",
+                    "module_utils/maindir/x.py",
+                    "module_utils/metrics/mainutil.py",
+                    "modules/mainmod.py",
+                ],
+            )
+            self.assertEqual(
+                sorted(str(p.relative_to(plugins_dir)) for p in sub_files),
+                [
+                    "module_utils/private_metrics_subrole_pcp/subutil.py",
+                    "modules/pcp_push.py",
+                    "test/subtest.py",
+                ],
+            )
+            for relpath in (
+                "filter/mainfilter.py",
+                "module_utils/maindir/x.py",
+                "module_utils/metrics/mainutil.py",
+                "modules/mainmod.py",
+                "module_utils/private_metrics_subrole_pcp/subutil.py",
+                "modules/pcp_push.py",
+                "test/subtest.py",
+            ):
+                self.assertTrue((plugins_dir / relpath).is_file(), f"missing {relpath}")
+
+    def test_convert_role_plugins_collision(self):
+        """Plugins with the same name but different content, from different
+        roles, cause a warning, and the first one copied is kept.  Plugins
+        with the same name and the same content at the same shared package
+        destination are not a collision: the identical-content branch of
+        _copy_plugin_file is taken, with no warning, and both conversions
+        return the destination."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path, subrole_path = self.create_plugin_test_tree(top)
+            other_subrole_path = role_path / "roles" / "other"
+            # same name as the sub-role plugin, different content
+            library = other_subrole_path / "library"
+            library.mkdir(parents=True)
+            (library / "pcp_push.py").write_text("# other version\n")
+            # the same name and content as the sub-role module_utils - both
+            # roles provide an identical subutil.py in a module_utils
+            # sub-directory, which both copy to the same shared package
+            # destination plugins/module_utils/subpkg
+            for sr_path in (subrole_path, other_subrole_path):
+                subpkg = sr_path / "module_utils" / "subpkg"
+                subpkg.mkdir(parents=True)
+                (subpkg / "subutil.py").write_text("# subutil\n")
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            dest_base_dir.mkdir(parents=True)
+            copied_plugins = {}
+            convert_role_plugins(role_path, dest_base_dir, "metrics", copied_plugins)
+            sub_files = convert_role_plugins(
+                subrole_path,
+                dest_base_dir,
+                "private_metrics_subrole_pcp",
+                copied_plugins,
+            )
+            with self.assertLogs(level="ERROR") as cm:
+                other_files = convert_role_plugins(
+                    other_subrole_path,
+                    dest_base_dir,
+                    "private_metrics_subrole_other",
+                    copied_plugins,
+                )
+            self.assertTrue(
+                any("pcp_push.py" in msg and "skipping" in msg for msg in cm.output),
+                cm.output,
+            )
+            # the sub-role version is kept
+            self.assertEqual(
+                (dest_base_dir / "plugins" / "modules" / "pcp_push.py").read_text(),
+                "# pcp_push\n",
+            )
+            # both conversions return the shared package destination of
+            # the identical utility file, and the sub-role version is kept
+            subutil_dest = (
+                dest_base_dir / "plugins" / "module_utils" / "subpkg" / "subutil.py"
+            )
+            self.assertIn(subutil_dest, sub_files)
+            self.assertIn(subutil_dest, other_files)
+            self.assertEqual(subutil_dest.read_text(), "# subutil\n")
+            # the identical module_utils file is not a collision
+            self.assertFalse(any("subutil" in msg for msg in cm.output), cm.output)
+
+    def test_convert_role_plugins_symlinks(self):
+        """The symlinks to the utility files remain valid after the
+        relocation of the utility files to plugins/module_utils/ROLE: the
+        link to a utility file and its target are both kept under ROLE, or
+        the link target is rewritten to the relocated file.  A symlink whose
+        target cannot be relocated is copied as is, and is skipped, with a
+        warning, instead of crashing, by rewrite_plugin_imports."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path = top / "src" / "linux-system-roles" / "metrics"
+            module_utils = role_path / "module_utils"
+            module_utils.mkdir(parents=True)
+            (module_utils / "util0.py").write_text("# util0\n")
+            # a symlink to a sibling utility file - both the link and its
+            # target are kept under ROLE
+            (module_utils / "util1.py").symlink_to("util0.py")
+            # a sub-directory
+            subdir = module_utils / "subdir"
+            subdir.mkdir()
+            (subdir / "x.py").write_text("# x\n")
+            # a symlink in the sub-directory to a utility file directly in
+            # module_utils - the link target is rewritten to the relocated
+            # file
+            (subdir / "y.py").symlink_to("../util0.py")
+            # a symlink to a file in the sub-directory - the link is kept
+            # under ROLE, and the link target is rewritten
+            (module_utils / "util2.py").symlink_to("subdir/x.py")
+            # a symlink to a sub-directory - copied as a symlink to the
+            # sub-directory
+            (module_utils / "linkdir").symlink_to("subdir")
+            # a .py-named symlink to a sub-directory - not a Python file:
+            # skipped by the import rewriting, which would otherwise fail
+            # to read it
+            (module_utils / "linkpkg.py").symlink_to("subdir")
+            # a symlink whose target cannot be relocated - copied as is
+            (module_utils / "util3.py").symlink_to("../files/nope.py")
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            dest_base_dir.mkdir(parents=True)
+            copied_plugins = {}
+            plugin_files = convert_role_plugins(
+                role_path, dest_base_dir, "metrics", copied_plugins
+            )
+            module_utils_dir = dest_base_dir / "plugins" / "module_utils"
+
+            # the utility file and the link to it are both under ROLE, and
+            # the link is not dangling
+            util1 = module_utils_dir / "metrics" / "util1.py"
+            self.assertTrue((module_utils_dir / "metrics" / "util0.py").is_file())
+            self.assertTrue(util1.is_symlink())
+            self.assertTrue(util1.exists())
+            self.assertEqual(os.readlink(util1), "util0.py")
+
+            # the sub-directory is copied as it is
+            self.assertTrue((module_utils_dir / "subdir" / "x.py").is_file())
+
+            # the link in the sub-directory points to the relocated file
+            y = module_utils_dir / "subdir" / "y.py"
+            self.assertTrue(y.is_symlink())
+            self.assertTrue(y.exists())
+            self.assertEqual(
+                os.readlink(y),
+                os.path.relpath(
+                    module_utils_dir / "metrics" / "util0.py",
+                    module_utils_dir / "subdir",
+                ),
+            )
+
+            # the link to the file of the sub-directory is under ROLE, with
+            # the target rewritten
+            util2 = module_utils_dir / "metrics" / "util2.py"
+            self.assertTrue(util2.is_symlink())
+            self.assertTrue(util2.exists())
+            self.assertEqual(
+                os.readlink(util2),
+                os.path.relpath(
+                    module_utils_dir / "subdir" / "x.py", module_utils_dir / "metrics"
+                ),
+            )
+
+            # the link to the sub-directory
+            linkdir = module_utils_dir / "linkdir"
+            self.assertTrue(linkdir.is_symlink())
+            self.assertTrue(linkdir.exists())
+            self.assertEqual(os.readlink(linkdir), "subdir")
+
+            # the .py-named link to the sub-directory is copied as a
+            # symlink to the relocated sub-directory, and is skipped by
+            # the import rewriting below, which does not read it - a
+            # symlink which resolves to a directory is not a Python file
+            linkpkg = module_utils_dir / "linkpkg.py"
+            self.assertTrue(linkpkg.is_symlink())
+            self.assertTrue(linkpkg.exists())
+            self.assertEqual(os.readlink(linkpkg), "subdir")
+
+            # the link whose target cannot be relocated is copied as is, and
+            # dangles - rewrite_plugin_imports skips it without crashing
+            util3 = module_utils_dir / "metrics" / "util3.py"
+            self.assertTrue(util3.is_symlink())
+            self.assertFalse(util3.exists())
+            config["namespace"] = namespace
+            config["collection"] = collection_name
+            config["dest_path"] = dest_base_dir
+            config["module_utils_dir"] = module_utils_dir
+            config["module_utils"] = gather_module_utils_parts(module_utils_dir)
+            config["additional_rewrites"] = []
+            with self.assertLogs(level="WARNING") as cm:
+                rewrite_plugin_imports(plugin_files, role_path, "metrics")
+            self.assertTrue(
+                any(
+                    "dangling plugin symlink" in msg and "util3.py" in msg
+                    for msg in cm.output
+                ),
+                cm.output,
+            )
+
+    def test_convert_role_plugins_stale(self):
+        """A plugin left over from a previous conversion of the collection,
+        with a different content, is overwritten.  A stale symlink at the
+        destination is removed before the copy, so that it is not followed
+        by the copy of a regular file (which would corrupt the file it
+        points to), and so that the copy of a symlink does not fail with
+        FileExistsError."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path, subrole_path = self.create_plugin_test_tree(top)
+            # a module which is a symlink whose target cannot be relocated
+            # to the collection - it is copied as is
+            (role_path / "library" / "linkmod.py").symlink_to("../files/nope.py")
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            modules_dir = dest_base_dir / "plugins" / "modules"
+            modules_dir.mkdir(parents=True)
+            # a stale file from a previous conversion
+            (modules_dir / "pcp_push.py").write_text("# stale version\n")
+            # stale symlinks from a previous conversion
+            victim = top / "victim.py"
+            victim.write_text("# victim\n")
+            (modules_dir / "mainmod.py").symlink_to(
+                os.path.relpath(victim, modules_dir)
+            )
+            (modules_dir / "linkmod.py").symlink_to("nope.py")
+            copied_plugins = {}
+            convert_role_plugins(
+                subrole_path,
+                dest_base_dir,
+                "private_metrics_subrole_pcp",
+                copied_plugins,
+            )
+            self.assertEqual((modules_dir / "pcp_push.py").read_text(), "# pcp_push\n")
+            convert_role_plugins(
+                role_path,
+                dest_base_dir,
+                "metrics",
+                copied_plugins,
+            )
+            # the stale symlink is replaced by a regular file copy, and the
+            # file it pointed to is not modified - the copy must not follow
+            # the stale symlink
+            mainmod = modules_dir / "mainmod.py"
+            self.assertFalse(mainmod.is_symlink())
+            self.assertEqual(mainmod.read_text(), "# mainmod\n")
+            self.assertEqual(victim.read_text(), "# victim\n")
+            # the stale symlink is replaced by the copy of the symlink -
+            # copying a symlink over an existing file fails with
+            # FileExistsError
+            linkmod = modules_dir / "linkmod.py"
+            self.assertTrue(linkmod.is_symlink())
+            self.assertEqual(os.readlink(linkmod), "../files/nope.py")
+
+    def test_convert_role_plugins_symlink_into_source(self):
+        """A symlink left over from a previous conversion of the
+        collection, which points into the source checkout, is not kept
+        as an already present plugin, even though it points to the same
+        file as the source symlink: the already present shortcut applies
+        only to a dest symlink which already points to the relocated
+        collection target, so the link proceeds through the relocation -
+        otherwise the collection would hold a link into the source
+        checkout, which the import rewriting does not necessarily
+        replace, as it writes a plugin file only when its content
+        changes - see _write_plugin_bytes."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path = top / "src" / "linux-system-roles" / "metrics"
+            library = role_path / "library"
+            module_utils = role_path / "module_utils"
+            library.mkdir(parents=True)
+            module_utils.mkdir()
+            # the utility file holds no ansible.module_utils imports - no
+            # import edits are needed, so nothing else would replace a
+            # link into the source checkout at the destination
+            (module_utils / "util0.py").write_text("# util0\n")
+            # a library module symlinked to the utility file - its target
+            # is inside the module_utils dir, so the link target is
+            # relocated
+            (library / "mod.py").symlink_to("../module_utils/util0.py")
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            modules_dir = dest_base_dir / "plugins" / "modules"
+            module_utils_dir = dest_base_dir / "plugins" / "module_utils"
+            # leftovers from a previous conversion of this collection,
+            # run by a version which copied the symlinks with their
+            # original targets: the utility file was copied, and the
+            # module link points into the source checkout
+            (module_utils_dir / "metrics").mkdir(parents=True)
+            modules_dir.mkdir(parents=True)
+            (module_utils_dir / "metrics" / "util0.py").write_text("# util0\n")
+            (modules_dir / "mod.py").symlink_to(
+                os.path.relpath(module_utils / "util0.py", modules_dir)
+            )
+            copied_plugins = {}
+            convert_role_plugins(role_path, dest_base_dir, "metrics", copied_plugins)
+            # the module link points to the relocated utility file of the
+            # collection, and resolves inside the collection - not into
+            # the source checkout
+            mod = modules_dir / "mod.py"
+            self.assertTrue(mod.is_symlink())
+            self.assertTrue(mod.exists())
+            self.assertEqual(
+                os.readlink(mod),
+                os.path.relpath(module_utils_dir / "metrics" / "util0.py", modules_dir),
+            )
+            self.assertEqual(
+                Path(os.path.realpath(mod)),
+                module_utils_dir / "metrics" / "util0.py",
+            )
+
+    def test_convert_role_plugins_symlink_idempotent(self):
+        """A re-conversion of a role over an existing collection keeps
+        an already correct relocated plugin symlink through the
+        already-present shortcut: the dest link is compared with the
+        planned relocated target directly, because it resolves to the
+        copy of the target inside the collection, not to the source
+        file which the src link resolves to, so a comparison through
+        the files they resolve to never matches - without the direct
+        comparison the shortcut does not fire for a relocated symlink,
+        and the conversion needlessly unlinks and re-creates the link -
+        see _copy_plugin_file."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path = top / "src" / "linux-system-roles" / "metrics"
+            library = role_path / "library"
+            module_utils = role_path / "module_utils"
+            library.mkdir(parents=True)
+            module_utils.mkdir()
+            # the utility file holds no ansible.module_utils imports - no
+            # import edits change the plugin content
+            (module_utils / "util0.py").write_text("# util0\n")
+            # a library module symlinked to the utility file - its target
+            # is inside the module_utils dir, so the link target is
+            # relocated
+            (library / "mod.py").symlink_to("../module_utils/util0.py")
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            modules_dir = dest_base_dir / "plugins" / "modules"
+            copied_plugins = {}
+            convert_role_plugins(role_path, dest_base_dir, "metrics", copied_plugins)
+            mod = modules_dir / "mod.py"
+            self.assertTrue(mod.is_symlink())
+            link_target = os.readlink(mod)
+            inode = mod.lstat().st_ino
+            # a re-conversion of the same role over the existing
+            # collection, with a fresh copied_plugins dict, as in a new
+            # conversion process - the already correct relocated link is
+            # kept through the already-present shortcut, not unlinked
+            # and re-created: its inode is unchanged, and the shortcut
+            # reports the plugin as already present
+            with self.assertLogs(level="DEBUG") as cm:
+                convert_role_plugins(role_path, dest_base_dir, "metrics", {})
+            self.assertTrue(
+                any(f"is already present at {mod}" in msg for msg in cm.output),
+                cm.output,
+            )
+            self.assertEqual(mod.lstat().st_ino, inode)
+            self.assertEqual(os.readlink(mod), link_target)
+
+    def test_convert_role_plugins_dest_entry_types(self):
+        """The type and the ownership of an existing entry at a
+        destination path are checked before a plugin directory is
+        descended into, or a plugin file is copied over it: two real
+        directories are merged; a file or a symlink where a directory is
+        needed, or a directory where a file is needed, is replaced only
+        if it is left over from a previous conversion of the collection
+        - an entry copied from another role of this conversion is a
+        collision, which is reported, while the existing entry is kept;
+        the copy does not descend into a symlink, which could modify a
+        file outside the collection."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path, subrole_path = self.create_plugin_test_tree(top)
+            library = role_path / "library"
+            sublibrary = subrole_path / "library"
+            # merge: both roles have a directory with the same name
+            for path, name, text in (
+                (library, "mainmod.py", "# main\n"),
+                (sublibrary, "submod.py", "# sub\n"),
+            ):
+                (path / "common").mkdir()
+                (path / "common" / name).write_text(text)
+            # the main role has a file where the sub-role has a directory
+            (library / "taken").write_text("# main file\n")
+            (sublibrary / "taken").mkdir()
+            (sublibrary / "taken" / "inner.py").write_text("# inner\n")
+            # the main role has a directory where the sub-role has a file
+            (library / "holder").mkdir()
+            (library / "holder" / "inner.py").write_text("# main inner\n")
+            (sublibrary / "holder").write_text("# sub file\n")
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            modules_dir = dest_base_dir / "plugins" / "modules"
+            # stale entries left over from a previous conversion of the
+            # collection: a file, a directory, and a symlink to a
+            # directory outside the collection
+            modules_dir.mkdir(parents=True)
+            (modules_dir / "stale_file").write_text("# stale\n")
+            (modules_dir / "stale_dir").mkdir()
+            (modules_dir / "stale_dir" / "junk.py").write_text("# junk\n")
+            outside = top / "outside"
+            outside.mkdir()
+            (outside / "victim.py").write_text("# victim\n")
+            (modules_dir / "stale_link").symlink_to(
+                os.path.relpath(outside, modules_dir), target_is_directory=True
+            )
+            # the role has a directory for each stale entry
+            for name in ("stale_file", "stale_link"):
+                (library / name).mkdir()
+                (library / name / "inner.py").write_text("# inner\n")
+            # ... and a file where the stale directory is
+            (library / "stale_dir").write_text("# fresh file\n")
+            copied_plugins = {}
+            convert_role_plugins(role_path, dest_base_dir, "metrics", copied_plugins)
+            with self.assertLogs(level="ERROR") as cm:
+                convert_role_plugins(
+                    subrole_path,
+                    dest_base_dir,
+                    "private_metrics_subrole_pcp",
+                    copied_plugins,
+                )
+            # the collisions of the sub-role with the main role are
+            # reported, and nothing else
+            self.assertEqual(len(cm.output), 2, cm.output)
+            self.assertTrue(
+                any(
+                    "is a directory, not a file" in msg and "taken" in msg
+                    for msg in cm.output
+                ),
+                cm.output,
+            )
+            self.assertTrue(
+                any(
+                    "is a file, not a directory" in msg and "holder" in msg
+                    for msg in cm.output
+                ),
+                cm.output,
+            )
+            # the directories of the two roles are merged
+            self.assertEqual(
+                (modules_dir / "common" / "mainmod.py").read_text(), "# main\n"
+            )
+            self.assertEqual(
+                (modules_dir / "common" / "submod.py").read_text(), "# sub\n"
+            )
+            # the entries of the main role are kept
+            self.assertTrue((modules_dir / "taken").is_file())
+            self.assertEqual((modules_dir / "taken").read_text(), "# main file\n")
+            self.assertEqual(
+                (modules_dir / "holder" / "inner.py").read_text(), "# main inner\n"
+            )
+            # the stale entries are replaced
+            self.assertEqual(
+                (modules_dir / "stale_file" / "inner.py").read_text(), "# inner\n"
+            )
+            self.assertTrue((modules_dir / "stale_dir").is_file())
+            self.assertEqual((modules_dir / "stale_dir").read_text(), "# fresh file\n")
+            # the stale symlink is replaced with a real directory - the
+            # copy does not write through it
+            self.assertTrue((modules_dir / "stale_link").is_dir())
+            self.assertFalse((modules_dir / "stale_link").is_symlink())
+            self.assertEqual(
+                (modules_dir / "stale_link" / "inner.py").read_text(), "# inner\n"
+            )
+            self.assertEqual((outside / "victim.py").read_text(), "# victim\n")
+            self.assertEqual(sorted(p.name for p in outside.iterdir()), ["victim.py"])
+
+    def test_convert_role_plugins_role_utils_dir_entry(self):
+        """The directory-entry collision policy is applied to the
+        role-specific directory plugins/module_utils/ROLE before its
+        children - the utility files directly in the module_utils dir
+        of the role - are copied into it: a real directory at the path
+        is merged with them, while a file or a symlink at the path is
+        replaced only if it is left over from a previous conversion of
+        the collection - an entry copied from another role of this
+        conversion, such as the copy of a symlink to a sub-directory of
+        its module_utils whose name is the same as the name of this
+        role, is a collision, which is reported, while the existing
+        entry is kept and the utility files of the role are skipped: a
+        symlink at the path must not redirect the copy of the children,
+        which would write outside the collection or into the files of
+        another role, while the ownership of the path, not of the file,
+        is recorded."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path, subrole_path = self.create_plugin_test_tree(top)
+            # the main role has a symlink to its maindir sub-directory,
+            # named as the collection name of the sub-role: its copy at
+            # plugins/module_utils/private_metrics_subrole_pcp occupies
+            # the place of the role-specific directory of the sub-role
+            (role_path / "module_utils" / "private_metrics_subrole_pcp").symlink_to(
+                "maindir"
+            )
+            # a role with a sub-directory named as the collection name
+            # of another role - a shared sub-directory, which ends up as
+            # a real directory at the role-specific path of that role
+            shared_role_path = top / "src" / "linux-system-roles" / "shared"
+            (shared_role_path / "module_utils" / "consumer").mkdir(parents=True)
+            (
+                shared_role_path / "module_utils" / "consumer" / "sharedutil.py"
+            ).write_text("# sharedutil\n")
+            # a role whose flat utility file lands in the real directory
+            # of shared - the two are merged
+            consumer_role_path = top / "src" / "linux-system-roles" / "consumer"
+            (consumer_role_path / "module_utils").mkdir(parents=True)
+            (consumer_role_path / "module_utils" / "util0.py").write_text(
+                "# consumer util0\n"
+            )
+            # a role whose role-specific path is pre-seeded with a
+            # regular file left over from a previous conversion of the
+            # collection
+            file_role_path = top / "src" / "linux-system-roles" / "fileleft"
+            (file_role_path / "module_utils").mkdir(parents=True)
+            (file_role_path / "module_utils" / "util1.py").write_text(
+                "# fileleft util1\n"
+            )
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            module_utils_dir = dest_base_dir / "plugins" / "module_utils"
+            module_utils_dir.mkdir(parents=True)
+            # leftovers from a previous conversion of the collection at
+            # the role-specific paths: a symlink to a directory outside
+            # the collection, and a regular file
+            outside = top / "outside"
+            outside.mkdir()
+            (outside / "victim.py").write_text("# victim\n")
+            (module_utils_dir / "metrics").symlink_to(
+                os.path.relpath(outside, module_utils_dir), target_is_directory=True
+            )
+            (module_utils_dir / "fileleft").write_text("# stale\n")
+            copied_plugins = {}
+            # the leftover symlink at the role-specific path of the main
+            # role is replaced with a real directory: its utility file
+            # is copied inside the collection, and nothing is written
+            # through the link, outside the collection
+            convert_role_plugins(role_path, dest_base_dir, "metrics", copied_plugins)
+            self.assertTrue((module_utils_dir / "metrics").is_dir())
+            self.assertFalse((module_utils_dir / "metrics").is_symlink())
+            self.assertEqual(
+                (module_utils_dir / "metrics" / "mainutil.py").read_text(),
+                "# mainutil\n",
+            )
+            self.assertEqual((outside / "victim.py").read_text(), "# victim\n")
+            self.assertEqual(sorted(p.name for p in outside.iterdir()), ["victim.py"])
+            # the real directory of shared at the role-specific path of
+            # consumer is merged with the flat utility file of consumer
+            convert_role_plugins(
+                shared_role_path, dest_base_dir, "shared", copied_plugins
+            )
+            convert_role_plugins(
+                consumer_role_path, dest_base_dir, "consumer", copied_plugins
+            )
+            self.assertEqual(
+                (module_utils_dir / "consumer" / "sharedutil.py").read_text(),
+                "# sharedutil\n",
+            )
+            self.assertEqual(
+                (module_utils_dir / "consumer" / "util0.py").read_text(),
+                "# consumer util0\n",
+            )
+            # the leftover regular file at the role-specific path of
+            # fileleft is replaced with a real directory
+            convert_role_plugins(
+                file_role_path, dest_base_dir, "fileleft", copied_plugins
+            )
+            self.assertTrue((module_utils_dir / "fileleft").is_dir())
+            self.assertEqual(
+                (module_utils_dir / "fileleft" / "util1.py").read_text(),
+                "# fileleft util1\n",
+            )
+            # the symlink copied from the main role occupies the
+            # role-specific path of the sub-role: its utility file is
+            # not written through the link - no file is created in its
+            # target maindir, and no ownership is recorded for a path
+            # under the link - the collision is reported, and the
+            # symlink of the main role is kept
+            with self.assertLogs(level="ERROR") as cm:
+                convert_role_plugins(
+                    subrole_path,
+                    dest_base_dir,
+                    "private_metrics_subrole_pcp",
+                    copied_plugins,
+                )
+            self.assertEqual(len(cm.output), 1, cm.output)
+            self.assertIn("is a directory, not a file", cm.output[0])
+            self.assertIn("private_metrics_subrole_pcp", cm.output[0])
+            self.assertTrue(
+                (module_utils_dir / "private_metrics_subrole_pcp").is_symlink()
+            )
+            self.assertFalse((module_utils_dir / "maindir" / "subutil.py").exists())
+            self.assertNotIn(
+                module_utils_dir / "private_metrics_subrole_pcp" / "subutil.py",
+                copied_plugins,
+            )
+            # the files of the maindir sub-directory of the main role are
+            # kept as they were
+            self.assertEqual(
+                (module_utils_dir / "maindir" / "x.py").read_text(), "# x\n"
+            )
+
+    def test_convert_role_plugins_shared_dir_symlink(self):
+        """A plugin which is a symlink to a sub-directory of the
+        module_utils of a role, shared with another role of the
+        conversion - both roles have a sub-directory with the same name
+        and content, and a .py-named symlink to it - is copied as a
+        symlink, without its target being read: the original content of
+        the plugins shared by several roles is recorded by the import
+        rewriting, at its first encounter with each shared regular file,
+        after its file-type checks, which skip a symlink to a directory
+        - not by the copy, which reads no plugin file, so that the copy
+        of the shared symlink does not fail.  The shared regular files
+        are still converted from their original content for each role,
+        and a role-dependent conversion conflict is still reported."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path, subrole_path = self.create_plugin_test_tree(top)
+            # each role has its own myutil - they are relocated to
+            # different role-specific directories of the collection
+            (role_path / "module_utils" / "myutil.py").write_text("# main util\n")
+            (subrole_path / "module_utils" / "myutil.py").write_text("# sub util\n")
+            # both roles have a pkg sub-directory with the same util0.py,
+            # which imports the role's own myutil - the conversion of the
+            # shared file is role-dependent - and a .py-named symlink to
+            # the sub-directory, whose copy is shared by both roles
+            for path in (role_path, subrole_path):
+                (path / "module_utils" / "pkg").mkdir()
+                (path / "module_utils" / "pkg" / "util0.py").write_text(
+                    "import ansible.module_utils.myutil\n"
+                )
+                (path / "module_utils" / "link.py").symlink_to("pkg")
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            dest_base_dir.mkdir(parents=True)
+            module_utils_dir = dest_base_dir / "plugins" / "module_utils"
+            # config must be set before the rewriting - see _plugin_file_key
+            config["namespace"] = namespace
+            config["collection"] = collection_name
+            config["dest_path"] = dest_base_dir
+            config["module_utils_dir"] = module_utils_dir
+            copied_plugins = {}
+            shared_content = {}
+            plugin_roles = {}
+            # the copy of the plugins of the sub-role, which encounters
+            # the symlink and the pkg files already copied from the main
+            # role with the same content, must not read them - the copy
+            # of the shared symlink to the sub-directory used to fail,
+            # because reading the link reads its target, a directory
+            main_files = self.convert_plugins(
+                role_path, dest_base_dir, "metrics", copied_plugins, shared_content
+            )
+            sub_files = self.convert_plugins(
+                subrole_path,
+                dest_base_dir,
+                "private_metrics_subrole_pcp",
+                copied_plugins,
+                shared_content,
+            )
+            # the shared symlink is kept, and accepted for both roles
+            link = module_utils_dir / "link.py"
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(os.readlink(link), "pkg")
+            self.assertIn(link, main_files)
+            self.assertIn(link, sub_files)
+            config["module_utils"] = gather_module_utils_parts(module_utils_dir)
+            config["additional_rewrites"] = []
+            rewrite_plugin_imports(
+                main_files, role_path, "metrics", shared_content, plugin_roles
+            )
+            expected_metrics = (
+                "import ansible_collections.{0}.{1}.plugins.module_utils."
+                "metrics.myutil\n".format(namespace, collection_name)
+            )
+            # the shared file was converted for the main role
+            self.assertEqual(
+                (module_utils_dir / "pkg" / "util0.py").read_text(), expected_metrics
+            )
+            with self.assertLogs(level="ERROR") as cm:
+                rewrite_plugin_imports(
+                    sub_files,
+                    subrole_path,
+                    "private_metrics_subrole_pcp",
+                    shared_content,
+                    plugin_roles,
+                )
+            # the conversion of the shared file is role-dependent - the
+            # conflict is reported, and the version of the main role is
+            # kept, which proves the conversion of the sub-role was
+            # computed from the recorded original content, not from the
+            # content rewritten for the main role
+            self.assertTrue(
+                any(
+                    "util0.py" in msg and "are rewritten differently" in msg
+                    for msg in cm.output
+                ),
+                cm.output,
+            )
+            self.assertEqual(
+                (module_utils_dir / "pkg" / "util0.py").read_text(), expected_metrics
+            )
+            # the original content of the shared file was recorded by the
+            # rewriting, keyed by its resolved target
+            key = Path(os.path.realpath(module_utils_dir / "pkg" / "util0.py"))
+            self.assertIn(key, shared_content)
+            self.assertEqual(
+                shared_content[key], b"import ansible.module_utils.myutil\n"
+            )
+            # the shared symlink to the sub-directory is still a symlink,
+            # and its target is a directory of the collection
+            self.assertTrue(link.is_symlink())
+            self.assertTrue((module_utils_dir / "pkg" / "util0.py").is_file())
+
+    def test_convert_role_plugins_regular_over_symlink(self):
+        """A regular source file is copied over a destination symlink,
+        even when the symlink points at the source file itself: they are
+        not treated as the same file, so that the collection holds a
+        regular file, not a symlink to the source file outside the
+        collection.  The early return for an already present plugin
+        applies only when the destination is a regular file with the
+        same content."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path, subrole_path = self.create_plugin_test_tree(top)
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            modules_dir = dest_base_dir / "plugins" / "modules"
+            modules_dir.mkdir(parents=True)
+            # a stale symlink left over from a previous conversion of the
+            # collection, pointing at the source file itself
+            mainmod_src = role_path / "library" / "mainmod.py"
+            (modules_dir / "mainmod.py").symlink_to(mainmod_src)
+            # src and dest resolve to the same file - they are still not
+            # treated as the same file
+            self.assertTrue(os.path.samefile(mainmod_src, modules_dir / "mainmod.py"))
+            copied_plugins = {}
+            convert_role_plugins(role_path, dest_base_dir, "metrics", copied_plugins)
+            # the regular file was copied over the symlink
+            mainmod = modules_dir / "mainmod.py"
+            self.assertFalse(mainmod.is_symlink())
+            self.assertEqual(mainmod.read_text(), "# mainmod\n")
+            # the early return applies when the destination is a regular
+            # file with the same content: converting the role again does
+            # not copy the plugins again
+            with self.assertLogs(level="DEBUG") as cm:
+                convert_role_plugins(
+                    role_path, dest_base_dir, "metrics", copied_plugins
+                )
+            self.assertTrue(
+                any(
+                    "already present" in msg and "mainmod.py" in msg
+                    for msg in cm.output
+                ),
+                cm.output,
+            )
+            self.assertFalse(mainmod.is_symlink())
+            self.assertEqual(mainmod.read_text(), "# mainmod\n")
+
+    def test_convert_tests_plugin_symlinks(self):
+        """The symlinks in the plugin directories of the role tests are
+        converted to point to the plugins of the collection: the
+        module_utils files are laid out with the same decision as the
+        copy of the module_utils - see _module_utils_dest - a flat
+        utility file is targeted under plugins/module_utils/ROLE/, the
+        role-specific directory created by convert_role_plugins for the
+        main role as well as for the sub-roles, while a sub-directory of
+        module_utils, and the nested paths inside it, is targeted under
+        plugins/module_utils/ as it is, shared by the roles of the
+        collection."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path, subrole_path = self.create_plugin_test_tree(top)
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            dest_base_dir.mkdir(parents=True)
+            tests_dir = dest_base_dir / "tests"
+            # the plugins of the main role and of the sub-role in the
+            # collection - module_utils/myutil.py of the main role, and
+            # module_utils/subutil.py of the sub-role, are relocated to
+            # their role-specific directories
+            (role_path / "module_utils" / "myutil.py").write_text("# myutil\n")
+            # a nested utility of the sub-role - module_utils/subpkg/ is
+            # copied under the shared plugins/module_utils/subpkg/
+            (subrole_path / "module_utils" / "subpkg").mkdir()
+            (subrole_path / "module_utils" / "subpkg" / "helper.py").write_text(
+                "# helper\n"
+            )
+            copied_plugins = {}
+            convert_role_plugins(role_path, dest_base_dir, "metrics", copied_plugins)
+            convert_role_plugins(
+                subrole_path,
+                dest_base_dir,
+                "private_metrics_subrole_pcp",
+                copied_plugins,
+            )
+            plugins_dir = dest_base_dir / "plugins"
+            # the plugin directories of the tests of the main role and of
+            # the sub-role, with symlinks pointing back to the plugin
+            # directories of the roles
+            tests_library = tests_dir / "metrics" / "library"
+            tests_library.mkdir(parents=True)
+            (tests_library / "mainmod.py").symlink_to(
+                os.path.relpath(role_path / "library" / "mainmod.py", tests_library)
+            )
+            tests_module_utils = tests_dir / "metrics" / "module_utils"
+            tests_module_utils.mkdir(parents=True)
+            (tests_module_utils / "myutil.py").symlink_to(
+                os.path.relpath(
+                    role_path / "module_utils" / "myutil.py", tests_module_utils
+                )
+            )
+            # links to a nested utility of the main role - maindir/x.py in
+            # create_plugin_test_tree - and to its sub-directory
+            (tests_module_utils / "x.py").symlink_to(
+                os.path.relpath(
+                    role_path / "module_utils" / "maindir" / "x.py",
+                    tests_module_utils,
+                )
+            )
+            (tests_module_utils / "maindir").symlink_to(
+                os.path.relpath(
+                    role_path / "module_utils" / "maindir", tests_module_utils
+                )
+            )
+            sub_tests_module_utils = (
+                tests_dir / "private_metrics_subrole_pcp" / "module_utils"
+            )
+            sub_tests_module_utils.mkdir(parents=True)
+            (sub_tests_module_utils / "subutil.py").symlink_to(
+                os.path.relpath(
+                    subrole_path / "module_utils" / "subutil.py",
+                    sub_tests_module_utils,
+                )
+            )
+            # a link to a nested utility of the sub-role
+            (sub_tests_module_utils / "helper.py").symlink_to(
+                os.path.relpath(
+                    subrole_path / "module_utils" / "subpkg" / "helper.py",
+                    sub_tests_module_utils,
+                )
+            )
+            convert_tests_plugin_symlinks(
+                tests_dir / "metrics", "metrics", dest_base_dir, role_path
+            )
+            convert_tests_plugin_symlinks(
+                tests_dir / "private_metrics_subrole_pcp",
+                "private_metrics_subrole_pcp",
+                dest_base_dir,
+                subrole_path,
+            )
+            # the symlinks now point to the plugins of the collection,
+            # and they resolve
+            mainmod = tests_library / "mainmod.py"
+            self.assertTrue(mainmod.is_symlink())
+            self.assertEqual(
+                os.path.realpath(mainmod),
+                os.path.realpath(plugins_dir / "modules" / "mainmod.py"),
+            )
+            self.assertTrue(mainmod.exists())
+            myutil = tests_module_utils / "myutil.py"
+            self.assertTrue(myutil.is_symlink())
+            self.assertEqual(
+                os.path.realpath(myutil),
+                os.path.realpath(
+                    plugins_dir / "module_utils" / "metrics" / "myutil.py"
+                ),
+            )
+            self.assertTrue(myutil.exists())
+            subutil = sub_tests_module_utils / "subutil.py"
+            self.assertTrue(subutil.is_symlink())
+            self.assertEqual(
+                os.path.realpath(subutil),
+                os.path.realpath(
+                    plugins_dir
+                    / "module_utils"
+                    / "private_metrics_subrole_pcp"
+                    / "subutil.py"
+                ),
+            )
+            self.assertTrue(subutil.exists())
+            # a nested utility of the main role is targeted under the
+            # shared plugins/module_utils/maindir/, like the copy of the
+            # module_utils sub-directories - see _module_utils_dest
+            x = tests_module_utils / "x.py"
+            self.assertTrue(x.is_symlink())
+            self.assertEqual(
+                os.path.realpath(x),
+                os.path.realpath(plugins_dir / "module_utils" / "maindir" / "x.py"),
+            )
+            self.assertTrue(x.exists())
+            # a sub-directory of module_utils is targeted under the shared
+            # plugins/module_utils/ as it is
+            maindir = tests_module_utils / "maindir"
+            self.assertTrue(maindir.is_symlink())
+            self.assertEqual(
+                os.path.realpath(maindir),
+                os.path.realpath(plugins_dir / "module_utils" / "maindir"),
+            )
+            self.assertTrue(maindir.exists())
+            # a nested utility of the sub-role is targeted under the
+            # shared plugins/module_utils/subpkg/ too
+            helper = sub_tests_module_utils / "helper.py"
+            self.assertTrue(helper.is_symlink())
+            self.assertEqual(
+                os.path.realpath(helper),
+                os.path.realpath(plugins_dir / "module_utils" / "subpkg" / "helper.py"),
+            )
+            self.assertTrue(helper.exists())
+
+    def test_rewrite_plugin_imports(self):
+        """Rewrite the ansible.module_utils imports of sub-role plugins to
+        use the collection module_utils of the sub-role."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path, subrole_path = self.create_plugin_test_tree(top)
+            (subrole_path / "library" / "pcp_push.py").write_text(
+                "import ansible.module_utils.subutil\n"
+                "from ansible.module_utils import subutil, basic\n"
+            )
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            dest_base_dir.mkdir(parents=True)
+            module_utils_dir = dest_base_dir / "plugins" / "module_utils"
+            copied_plugins = {}
+            plugin_files = convert_role_plugins(
+                subrole_path,
+                dest_base_dir,
+                "private_metrics_subrole_pcp",
+                copied_plugins,
+            )
+            config["namespace"] = namespace
+            config["collection"] = collection_name
+            config["dest_path"] = dest_base_dir
+            config["module_utils_dir"] = module_utils_dir
+            config["module_utils"] = gather_module_utils_parts(module_utils_dir)
+            config["additional_rewrites"] = []
+            rewrite_plugin_imports(
+                plugin_files, subrole_path, "private_metrics_subrole_pcp"
+            )
+            self.assertEqual(
+                (dest_base_dir / "plugins" / "modules" / "pcp_push.py").read_text(),
+                "import ansible_collections.{0}.{1}.plugins.module_utils."
+                "private_metrics_subrole_pcp.subutil\n"
+                "from ansible_collections.{0}.{1}.plugins.module_utils."
+                "private_metrics_subrole_pcp import subutil\n"
+                "from ansible.module_utils import basic\n".format(
+                    namespace, collection_name
+                ),
+            )
+
+    def test_rewrite_plugin_imports_root_level_external(self):
+        """A root-level `from ansible.module_utils import ...` import of a
+        name which resolves to an external ansible utility is left on the
+        original path, even when a module_utils sub-directory of the same
+        name, provided by a sub-role, is present in the converted tree:
+        the names of a root-level import list are resolved against the
+        module_utils of the role being converted, by root_from_replace -
+        not against the module_utils of the whole converted tree, like
+        the names of a dotted import, by from_replace, which does not
+        match the root-level imports at all.  A root-level import of the
+        module_utils sub-directory of the sub-role itself is still
+        rewritten to the shared collection module_utils package."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path, subrole_path = self.create_plugin_test_tree(top)
+            # the plugin of the main role imports an external ansible
+            # utility with a root-level import
+            (role_path / "library" / "use_basic.py").write_text(
+                "from ansible.module_utils import basic\n"
+                "assert basic.__name__ == 'ansible.module_utils.basic'\n"
+            )
+            # the sub-role provides a module_utils sub-directory of the
+            # same name as the external utility - it is copied to the
+            # shared plugins/module_utils/basic/
+            basic_pkg = subrole_path / "module_utils" / "basic"
+            basic_pkg.mkdir()
+            (basic_pkg / "__init__.py").write_text("# basic\n")
+            # the plugin of the sub-role imports its own module_utils
+            # sub-directory with a root-level import
+            (subrole_path / "library" / "pcp_push.py").write_text(
+                "from ansible.module_utils import basic\n"
+            )
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            dest_base_dir.mkdir(parents=True)
+            module_utils_dir = dest_base_dir / "plugins" / "module_utils"
+            copied_plugins = {}
+            # the main role and the sub-role are converted first - the
+            # module_utils of the sub-roles, copied to the top-level
+            # plugins directory, are taken into account when the imports
+            # of the main role plugins are rewritten - see convert
+            main_files = convert_role_plugins(
+                role_path, dest_base_dir, "metrics", copied_plugins
+            )
+            sub_files = convert_role_plugins(
+                subrole_path,
+                dest_base_dir,
+                "private_metrics_subrole_pcp",
+                copied_plugins,
+            )
+            config["namespace"] = namespace
+            config["collection"] = collection_name
+            config["dest_path"] = dest_base_dir
+            config["module_utils_dir"] = module_utils_dir
+            config["module_utils"] = gather_module_utils_parts(module_utils_dir)
+            # the module_utils sub-directory of the sub-role is present
+            # in the converted tree
+            self.assertIn([b"basic"], config["module_utils"])
+            config["additional_rewrites"] = []
+            rewrite_plugin_imports(main_files, role_path, "metrics")
+            rewrite_plugin_imports(
+                sub_files, subrole_path, "private_metrics_subrole_pcp"
+            )
+            # the external root-level import of the main role plugin is
+            # kept on the original path - it is not redirected to the
+            # collection module_utils
+            self.assertEqual(
+                (dest_base_dir / "plugins" / "modules" / "use_basic.py").read_text(),
+                "from ansible.module_utils import basic\n"
+                "assert basic.__name__ == 'ansible.module_utils.basic'\n",
+            )
+            # the root-level import of the module_utils sub-directory of
+            # the sub-role is rewritten to the shared collection
+            # module_utils package
+            self.assertEqual(
+                (dest_base_dir / "plugins" / "modules" / "pcp_push.py").read_text(),
+                "from ansible_collections.{0}.{1}.plugins.module_utils "
+                "import basic\n".format(namespace, collection_name),
+            )
+
+    def test_rewrite_plugin_imports_root_level_paren_comment(self):
+        """The closing parenthesis of the parenthesized form of a
+        root-level `from ansible.module_utils import ...` import is
+        located outside comments: a comment inside the import list may
+        contain a closing parenthesis, and all the imported names,
+        including those after such a comment, are captured and resolved
+        - a role utility after the comment is rewritten to the
+        collection module_utils, an external ansible utility after the
+        comment keeps the ansible.module_utils path, and an import
+        whose names all resolve to the same collection package is
+        rewritten with the original import list preserved verbatim,
+        with its comment."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path = top / "src" / "linux-system-roles" / "metrics"
+            module_utils = role_path / "module_utils"
+            module_utils.mkdir(parents=True)
+            (module_utils / "util0.py").write_text("VAL = 'util0'\n")
+            (module_utils / "util1.py").write_text("VAL = 'util1'\n")
+            library = role_path / "library"
+            library.mkdir()
+            (library / "pushmod.py").write_text(
+                "from ansible.module_utils import (basic,  # (external)\n"
+                "    util0)\n"
+                "from ansible.module_utils import (util0,  # (role)\n"
+                "    basic)\n"
+                "from ansible.module_utils import (util0,  # (role)\n"
+                "    util1)\n"
+                "from ansible.module_utils import (util0, util1)  # (both)\n"
+                "from ansible.module_utils import (\n"
+                "    basic,  # (external)\n"
+                "    util0,\n"
+                ")\n"
+            )
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            dest_base_dir.mkdir(parents=True)
+            module_utils_dir = dest_base_dir / "plugins" / "module_utils"
+            copied_plugins = {}
+            plugin_files = convert_role_plugins(
+                role_path, dest_base_dir, "metrics", copied_plugins
+            )
+            config["namespace"] = namespace
+            config["collection"] = collection_name
+            config["dest_path"] = dest_base_dir
+            config["module_utils_dir"] = module_utils_dir
+            config["module_utils"] = gather_module_utils_parts(module_utils_dir)
+            config["additional_rewrites"] = []
+            rewrite_plugin_imports(plugin_files, role_path, "metrics")
+            self.assertEqual(
+                (dest_base_dir / "plugins" / "modules" / "pushmod.py").read_text(),
+                "from ansible.module_utils import basic\n"
+                "from ansible_collections.{0}.{1}.plugins.module_utils."
+                "metrics import util0\n"
+                "from ansible_collections.{0}.{1}.plugins.module_utils."
+                "metrics import util0\n"
+                "from ansible.module_utils import basic\n"
+                "from ansible_collections.{0}.{1}.plugins.module_utils."
+                "metrics import (util0,  # (role)\n"
+                "    util1)\n"
+                "from ansible_collections.{0}.{1}.plugins.module_utils."
+                "metrics import (util0, util1)  # (both)\n"
+                "from ansible.module_utils import basic\n"
+                "from ansible_collections.{0}.{1}.plugins.module_utils."
+                "metrics import util0\n".format(namespace, collection_name),
+            )
+
+    def test_rewrite_plugin_imports_bare_names(self):
+        """A bare utility name of an ansible.module_utils import is
+        qualified with the role only when the source role contains the
+        corresponding flat module_utils .py file: a bare name which the
+        role provides neither as a flat .py file nor as a module_utils
+        sub-directory is left unchanged, in both the import and the
+        from-import form - an external ansible.module_utils module keeps
+        its original path, and a name of an import list which matches a
+        module_utils sub-directory of the converted tree does not
+        redirect the module path to the collection.  A bare name of a
+        module_utils sub-directory of the role keeps its bare name and
+        is rewritten to the shared collection module_utils."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path = top / "src" / "linux-system-roles" / "metrics"
+            module_utils = role_path / "module_utils"
+            module_utils.mkdir(parents=True)
+            # a flat utility file of the role
+            (module_utils / "util0.py").write_text("VAL = 'util0'\n")
+            # a module_utils sub-directory of the role
+            (module_utils / "argutil").mkdir()
+            (module_utils / "argutil" / "__init__.py").write_text("")
+            (module_utils / "argutil" / "helper.py").write_text("VAL = 'helper'\n")
+            library = role_path / "library"
+            library.mkdir()
+            # the bare names which the role does not provide: `common`
+            # and `basic` are external ansible modules, and the name
+            # `argutil` of the import list matches the module_utils
+            # sub-directory of the role, present in the converted tree
+            (library / "use_basic.py").write_text(
+                "import ansible.module_utils.common\n"
+                "from ansible.module_utils.common import argutil\n"
+                "from ansible.module_utils.basic import AnsibleModule\n"
+            )
+            # the bare names which the role provides: the flat utility
+            # file and the module_utils sub-directory
+            (library / "use_util.py").write_text(
+                "import ansible.module_utils.util0\n"
+                "from ansible.module_utils.util0 import VAL\n"
+                "from ansible.module_utils.argutil import helper\n"
+            )
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            dest_base_dir.mkdir(parents=True)
+            module_utils_dir = dest_base_dir / "plugins" / "module_utils"
+            copied_plugins = {}
+            plugin_files = convert_role_plugins(
+                role_path, dest_base_dir, "metrics", copied_plugins
+            )
+            config["namespace"] = namespace
+            config["collection"] = collection_name
+            config["dest_path"] = dest_base_dir
+            config["module_utils_dir"] = module_utils_dir
+            config["module_utils"] = gather_module_utils_parts(module_utils_dir)
+            config["additional_rewrites"] = []
+            rewrite_plugin_imports(plugin_files, role_path, "metrics")
+            # the bare names which the role does not provide are left
+            # unchanged, in both the import and the from-import form
+            self.assertEqual(
+                (dest_base_dir / "plugins" / "modules" / "use_basic.py").read_text(),
+                "import ansible.module_utils.common\n"
+                "from ansible.module_utils.common import argutil\n"
+                "from ansible.module_utils.basic import AnsibleModule\n",
+            )
+            # the flat utility file of the role is qualified with the
+            # role, and its module_utils sub-directory is rewritten to
+            # the shared collection module_utils
+            self.assertEqual(
+                (dest_base_dir / "plugins" / "modules" / "use_util.py").read_text(),
+                "import ansible_collections.{0}.{1}.plugins.module_utils."
+                "metrics.util0\n"
+                "from ansible_collections.{0}.{1}.plugins.module_utils."
+                "metrics.util0 import VAL\n"
+                "from ansible_collections.{0}.{1}.plugins.module_utils."
+                "argutil import helper\n".format(namespace, collection_name),
+            )
+
+    def test_rewrite_plugin_imports_references(self):
+        """References to the original module path, in the files processed
+        after the import was rewritten, are rewritten to the collection
+        module path generated for the import.  The explicitly aliased
+        imports are preserved unchanged, with their aliases, and are not
+        recorded for the subsequent rewrites."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path = top / "src" / "linux-system-roles" / "metrics"
+            library = role_path / "library"
+            library.mkdir(parents=True)
+            (library / "mod0.py").write_text("import ansible.module_utils.util0\n")
+            # mod1.py is processed after mod0.py:
+            # - the comma-listed import is not matched by IMPORT_RE, so its
+            #   module path is rewritten using the rewrite recorded for
+            #   mod0.py, and the `as myutil` alias is preserved
+            # - the explicitly aliased import is rewritten with its alias
+            #   preserved, and is not recorded for subsequent rewrites
+            # - the string reference to the module path is rewritten too
+            (library / "mod1.py").write_text(
+                "import os, ansible.module_utils.util0 as myutil\n"
+                "import ansible.module_utils.util0 as myutil2\n"
+                "MODPATH = 'ansible.module_utils.util0'\n"
+            )
+            module_utils = role_path / "module_utils"
+            module_utils.mkdir()
+            (module_utils / "util0.py").write_text("# util0\n")
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            module_utils_dir = dest_base_dir / "plugins" / "module_utils"
+            copied_plugins = {}
+            plugin_files = convert_role_plugins(
+                role_path, dest_base_dir, "metrics", copied_plugins
+            )
+            config["namespace"] = namespace
+            config["collection"] = collection_name
+            config["dest_path"] = dest_base_dir
+            config["module_utils_dir"] = module_utils_dir
+            config["module_utils"] = gather_module_utils_parts(module_utils_dir)
+            config["additional_rewrites"] = []
+            rewrite_plugin_imports(plugin_files, role_path, "metrics")
+            coll_path = (
+                "ansible_collections.{0}.{1}.plugins.module_utils.metrics.util0".format(
+                    namespace, collection_name
+                )
+            )
+            self.assertEqual(
+                (dest_base_dir / "plugins" / "modules" / "mod0.py").read_text(),
+                "import {0}\n".format(coll_path),
+            )
+            self.assertEqual(
+                (dest_base_dir / "plugins" / "modules" / "mod1.py").read_text(),
+                "import os, {0} as myutil\n"
+                "import {0} as myutil2\n"
+                "MODPATH = '{0}'\n".format(coll_path),
+            )
+            # only the plain import of mod0.py was recorded - the explicitly
+            # aliased imports were not
+            self.assertEqual(
+                config["additional_rewrites"],
+                [
+                    (
+                        b"ansible.module_utils.util0",
+                        b"ansible_collections.%s.%s.plugins.module_utils.metrics.util0"
+                        % (
+                            bytes(namespace, "utf-8"),
+                            bytes(collection_name, "utf-8"),
+                        ),
+                    )
+                ],
+            )
+
+    def test_rewrite_plugin_imports_references_order(self):
+        """The rewrites recorded for the imports are applied to all the
+        files of the role, after all of them were recorded: the output
+        does not depend on the order of the sibling files - a
+        comma-listed import like `import os, ansible.module_utils.util0
+        as myutil` is resolved clause by clause, with its ` as myutil`
+        alias preserved, and a reference to the original module path,
+        in a string, is rewritten also when its file sorts before the
+        file which holds the plain import of the module."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path = top / "src" / "linux-system-roles" / "metrics"
+            library = role_path / "library"
+            library.mkdir(parents=True)
+            module_utils = role_path / "module_utils"
+            module_utils.mkdir()
+            (module_utils / "util0.py").write_text("# util0\n")
+            # aaa_comma.py sorts before zzz_plain.py
+            (library / "aaa_comma.py").write_text(
+                "import os, ansible.module_utils.util0 as myutil\n"
+                "MODPATH = 'ansible.module_utils.util0'\n"
+            )
+            (library / "zzz_plain.py").write_text("import ansible.module_utils.util0\n")
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            dest_base_dir.mkdir(parents=True)
+            module_utils_dir = dest_base_dir / "plugins" / "module_utils"
+            copied_plugins = {}
+            plugin_files = convert_role_plugins(
+                role_path, dest_base_dir, "metrics", copied_plugins
+            )
+            config["namespace"] = namespace
+            config["collection"] = collection_name
+            config["dest_path"] = dest_base_dir
+            config["module_utils_dir"] = module_utils_dir
+            config["module_utils"] = gather_module_utils_parts(module_utils_dir)
+            config["additional_rewrites"] = []
+            rewrite_plugin_imports(plugin_files, role_path, "metrics")
+            coll_path = (
+                "ansible_collections.{0}.{1}.plugins.module_utils.metrics.util0".format(
+                    namespace, collection_name
+                )
+            )
+            # the comma-listed import and the string reference in
+            # aaa_comma.py are rewritten using the rewrite recorded for
+            # the plain import in zzz_plain.py, which is processed after
+            # it - with its ` as myutil` alias preserved
+            self.assertEqual(
+                (dest_base_dir / "plugins" / "modules" / "aaa_comma.py").read_text(),
+                "import os, {0} as myutil\n" "MODPATH = '{0}'\n".format(coll_path),
+            )
+            self.assertEqual(
+                (dest_base_dir / "plugins" / "modules" / "zzz_plain.py").read_text(),
+                "import {0}\n".format(coll_path),
+            )
+
+    def test_rewrite_plugin_imports_alias_binding(self):
+        """An import without an alias of a module which is in the
+        converted tree but not in the module_utils of the role being
+        converted - e.g. a utility of another role of the collection,
+        referenced by its role-qualified path - stays without an alias:
+        it binds the top-level collection package, and the references to
+        the original module path are rewritten to the collection module
+        path, which they resolve through - the paths are distinct, so
+        the references of several such imports cannot collide, unlike
+        aliases derived from the basenames of the modules - verified by
+        running the converted plugin."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path, subrole_path = self.create_plugin_test_tree(top)
+            # the main role utility has a run() function
+            (role_path / "module_utils" / "mainutil.py").write_text(
+                "def run():\n    return 'mainutil.run() called'\n"
+            )
+            # a utility with the SAME basename in a module_utils
+            # sub-directory of the main role - the two role-qualified
+            # imports of the sub-role plugin below must not be assigned
+            # the same basename-derived alias, which would collide
+            (role_path / "module_utils" / "maindir" / "mainutil.py").write_text(
+                "def run():\n    return 'maindir mainutil.run() called'\n"
+            )
+            # the sub-role plugin imports both by their role-qualified
+            # paths, without aliases, and calls them through the
+            # qualified references
+            (subrole_path / "library" / "pcp_push.py").write_text(
+                "import ansible.module_utils.metrics.mainutil\n"
+                "import ansible.module_utils.maindir.mainutil\n"
+                "assert ansible.module_utils.metrics.mainutil.run() =="
+                " 'mainutil.run() called'\n"
+                "assert ansible.module_utils.maindir.mainutil.run() =="
+                " 'maindir mainutil.run() called'\n"
+            )
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            dest_base_dir.mkdir(parents=True)
+            module_utils_dir = dest_base_dir / "plugins" / "module_utils"
+            copied_plugins = {}
+            main_plugin_files = convert_role_plugins(
+                role_path, dest_base_dir, "metrics", copied_plugins
+            )
+            sub_plugin_files = convert_role_plugins(
+                subrole_path,
+                dest_base_dir,
+                "private_metrics_subrole_pcp",
+                copied_plugins,
+            )
+            config["namespace"] = namespace
+            config["collection"] = collection_name
+            config["dest_path"] = dest_base_dir
+            config["module_utils_dir"] = module_utils_dir
+            config["module_utils"] = gather_module_utils_parts(module_utils_dir)
+            # each role's plugins are rewritten in their own pass, with
+            # their own recorded rewrites - like in convert_role
+            rewrite_plugin_imports(main_plugin_files, role_path, "metrics")
+            rewrite_plugin_imports(
+                sub_plugin_files, subrole_path, "private_metrics_subrole_pcp"
+            )
+            pcp_push = dest_base_dir / "plugins" / "modules" / "pcp_push.py"
+            mainutil_path = (
+                "ansible_collections.{0}.{1}.plugins.module_utils."
+                "metrics.mainutil".format(namespace, collection_name)
+            )
+            maindir_mainutil_path = (
+                "ansible_collections.{0}.{1}.plugins.module_utils."
+                "maindir.mainutil".format(namespace, collection_name)
+            )
+            self.assertEqual(
+                pcp_push.read_text(),
+                "import {0}\n"
+                "import {1}\n"
+                "assert {0}.run() == 'mainutil.run() called'\n"
+                "assert {1}.run() == 'maindir mainutil.run() called'\n".format(
+                    mainutil_path, maindir_mainutil_path
+                ),
+            )
+            # the recorded rewrites are the distinct collection module
+            # paths, which the references resolve through
+            self.assertEqual(
+                config["additional_rewrites"],
+                [
+                    (
+                        b"ansible.module_utils.metrics.mainutil",
+                        bytes(mainutil_path, "utf-8"),
+                    ),
+                    (
+                        b"ansible.module_utils.maindir.mainutil",
+                        bytes(maindir_mainutil_path, "utf-8"),
+                    ),
+                ],
+            )
+            # the run() calls resolve through the names bound by the
+            # generated imports
+            env = dict(os.environ)
+            # the child interpreter must run with the assertions
+            # enabled - a PYTHONOPTIMIZE of the parent environment
+            # must not disable the assert-based checks of the child
+            env.pop("PYTHONOPTIMIZE", None)
+            env["PYTHONPATH"] = str(dest_base_dir.parents[2])
+            result = subprocess.run(
+                [sys.executable, str(pcp_push)],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_rewrite_plugin_imports_import_comment(self):
+        """A trailing comment of an import statement is not an ` as
+        alias` part - even a comment containing the word `as` - and is
+        preserved in the rewritten import: an import with a comment but
+        without an alias is recorded like an unaliased import, so that
+        the later uses of the module path, like a call of run(), are
+        updated - in the import's own file as well as in the files
+        processed after it - and the converted plugin runs."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path, subrole_path = self.create_plugin_test_tree(top)
+            # the utilities have a run() function
+            (role_path / "module_utils" / "mainutil.py").write_text(
+                "def run():\n    return 'mainutil.run() called'\n"
+            )
+            (subrole_path / "module_utils" / "subutil.py").write_text(
+                "def run():\n    return 'subutil.run() called'\n"
+            )
+            # the imports have trailing comments - one of them contains
+            # the word `as`, which is part of the comment, not an alias -
+            # and the call uses the module path
+            (subrole_path / "library" / "pcp_push.py").write_text(
+                "import ansible.module_utils.subutil"
+                "  # noqa - a utility of this role\n"
+                "import ansible.module_utils.metrics.mainutil"
+                "  # as used by the main role\n"
+                "ansible.module_utils.subutil.run()\n"
+            )
+            # subtest.py is processed after pcp_push.py - its reference
+            # is updated using the rewrite recorded for the import in
+            # pcp_push.py
+            (subrole_path / "test_plugins" / "subtest.py").write_text(
+                "ansible.module_utils.subutil.run()\n"
+            )
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            dest_base_dir.mkdir(parents=True)
+            module_utils_dir = dest_base_dir / "plugins" / "module_utils"
+            copied_plugins = {}
+            main_plugin_files = convert_role_plugins(
+                role_path, dest_base_dir, "metrics", copied_plugins
+            )
+            sub_plugin_files = convert_role_plugins(
+                subrole_path,
+                dest_base_dir,
+                "private_metrics_subrole_pcp",
+                copied_plugins,
+            )
+            config["namespace"] = namespace
+            config["collection"] = collection_name
+            config["dest_path"] = dest_base_dir
+            config["module_utils_dir"] = module_utils_dir
+            config["module_utils"] = gather_module_utils_parts(module_utils_dir)
+            # each role's plugins are rewritten in their own pass, with
+            # their own recorded rewrites - like in convert_role
+            rewrite_plugin_imports(main_plugin_files, role_path, "metrics")
+            rewrite_plugin_imports(
+                sub_plugin_files, subrole_path, "private_metrics_subrole_pcp"
+            )
+            subutil_path = (
+                "ansible_collections.{0}.{1}.plugins.module_utils."
+                "private_metrics_subrole_pcp.subutil".format(namespace, collection_name)
+            )
+            pcp_push = dest_base_dir / "plugins" / "modules" / "pcp_push.py"
+            self.assertEqual(
+                pcp_push.read_text(),
+                f"import {subutil_path}  # noqa - a utility of this role\n"
+                "import ansible_collections.{0}.{1}.plugins.module_utils."
+                "metrics.mainutil"
+                "  # as used by the main role\n"
+                f"{subutil_path}.run()\n".format(namespace, collection_name),
+            )
+            subtest = dest_base_dir / "plugins" / "test" / "subtest.py"
+            self.assertEqual(
+                subtest.read_text(),
+                f"{subutil_path}.run()\n",
+            )
+            # the imports without aliases recorded the reference rewrites:
+            # the distinct collection module paths, which the references
+            # resolve through
+            self.assertEqual(
+                config["additional_rewrites"],
+                [
+                    (
+                        b"ansible.module_utils.subutil",
+                        bytes(subutil_path, "utf-8"),
+                    ),
+                    (
+                        b"ansible.module_utils.metrics.mainutil",
+                        bytes(
+                            "ansible_collections.{0}.{1}.plugins.module_utils."
+                            "metrics.mainutil".format(namespace, collection_name),
+                            "utf-8",
+                        ),
+                    ),
+                ],
+            )
+            # the run() call resolves through the name bound by the
+            # generated import
+            env = dict(os.environ)
+            # the child interpreter must run with the assertions
+            # enabled - a PYTHONOPTIMIZE of the parent environment
+            # must not disable the assert-based checks of the child
+            env.pop("PYTHONOPTIMIZE", None)
+            env["PYTHONPATH"] = str(dest_base_dir.parents[2])
+            result = subprocess.run(
+                [sys.executable, str(pcp_push)],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_rewrite_plugin_imports_alias_scope(self):
+        """The references to the module of an explicitly aliased import
+                which are within the scope of the alias are rewritten to the
+        alias - the only name an aliased import binds: the additional rewrites,
+        recorded for the imports without aliases, rewrite the references to the
+        collection module path, which does not resolve through an aliased
+        import.  The scope of the alias starts at the end of the import
+        statement, and ends at the end of the enclosing block - the end of the
+        file for a module-level import, the first line indented less than the
+        import for a local import - so the references outside it keep the full
+        collection module path - while a plugin with only an aliased import,
+        which calls the alias, is rewritten only in its import - verified by
+        running the converted plugins."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path, subrole_path = self.create_plugin_test_tree(top)
+            # the main role utility has a run() function
+            (role_path / "module_utils" / "mainutil.py").write_text(
+                "def run():\n    return 'mainutil.run() called'\n"
+            )
+            # the sub-role plugin has an unaliased import - which records
+            # the additional rewrite applied to all the files - and
+            # module-level references, and a local aliased import with a
+            # reference in its scope
+            (subrole_path / "library" / "pcp_push.py").write_text(
+                "import ansible.module_utils.metrics.mainutil\n"
+                "assert ansible.module_utils.metrics.mainutil.run() =="
+                " 'mainutil.run() called'\n"
+                "\n"
+                "def local():\n"
+                "    import ansible.module_utils.metrics.mainutil as u\n"
+                "    assert ansible.module_utils.metrics.mainutil.run() =="
+                " 'mainutil.run() called'\n"
+                "\n"
+                "assert ansible.module_utils.metrics.mainutil.run() =="
+                " 'mainutil.run() called'\n"
+                "local()\n"
+            )
+            # this plugin has ONLY the aliased import, and it calls the
+            # alias, the only name the import binds - as a plugin with
+            # an aliased import does - so its source is valid before the
+            # conversion: the conversion rewrites only the import, to
+            # the collection module path, and the reference through the
+            # alias must still resolve
+            (subrole_path / "test_plugins" / "subtest.py").write_text(
+                "import ansible.module_utils.metrics.mainutil as u\n"
+                "assert u.run() == 'mainutil.run() called'\n"
+            )
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            dest_base_dir.mkdir(parents=True)
+            module_utils_dir = dest_base_dir / "plugins" / "module_utils"
+            copied_plugins = {}
+            main_plugin_files = convert_role_plugins(
+                role_path, dest_base_dir, "metrics", copied_plugins
+            )
+            sub_plugin_files = convert_role_plugins(
+                subrole_path,
+                dest_base_dir,
+                "private_metrics_subrole_pcp",
+                copied_plugins,
+            )
+            config["namespace"] = namespace
+            config["collection"] = collection_name
+            config["dest_path"] = dest_base_dir
+            config["module_utils_dir"] = module_utils_dir
+            config["module_utils"] = gather_module_utils_parts(module_utils_dir)
+            # each role's plugins are rewritten in their own pass, with
+            # their own recorded rewrites - like in convert_role
+            rewrite_plugin_imports(main_plugin_files, role_path, "metrics")
+            rewrite_plugin_imports(
+                sub_plugin_files, subrole_path, "private_metrics_subrole_pcp"
+            )
+            mainutil_path = (
+                "ansible_collections.{0}.{1}.plugins.module_utils."
+                "metrics.mainutil".format(namespace, collection_name)
+            )
+            pcp_push = dest_base_dir / "plugins" / "modules" / "pcp_push.py"
+            # the reference within the scope of the local alias is
+            # rewritten to the alias; the references outside it keep the
+            # full collection module path
+            self.assertEqual(
+                pcp_push.read_text(),
+                "import {0}\n"
+                "assert {0}.run() == 'mainutil.run() called'\n"
+                "\n"
+                "def local():\n"
+                "    import {0} as u\n"
+                "    assert u.run() == 'mainutil.run() called'\n"
+                "\n"
+                "assert {0}.run() == 'mainutil.run() called'\n"
+                "local()\n".format(mainutil_path),
+            )
+            # the plugin with only the aliased import keeps calling the
+            # alias - only its import is rewritten, to the collection
+            # module path, and the reference through the alias still
+            # resolves
+            subtest = dest_base_dir / "plugins" / "test" / "subtest.py"
+            self.assertEqual(
+                subtest.read_text(),
+                "import {0} as u\n"
+                "assert u.run() == 'mainutil.run() called'\n".format(mainutil_path),
+            )
+            # the plugins run - the references resolve through the names
+            # bound by their imports
+            env = dict(os.environ)
+            # the child interpreter must run with the assertions
+            # enabled - a PYTHONOPTIMIZE of the parent environment
+            # must not disable the assert-based checks of the child
+            env.pop("PYTHONOPTIMIZE", None)
+            env["PYTHONPATH"] = str(dest_base_dir.parents[2])
+            for plugin in (pcp_push, subtest):
+                result = subprocess.run(
+                    [sys.executable, str(plugin)],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_rewrite_plugin_imports_alias_scope_strings(self):
+        """The alias substitution applies only to the code of the
+        plugin: a module path inside a string literal - a plain string,
+        a literal chunk of an f-string, or a docstring - is the path of
+        the module, not a name bound by the aliased import, so it keeps
+        the qualified module path - the original one when no additional
+        rewrite was recorded for the module, as for a role whose plugins
+        hold only aliased imports, and the collection one, which the
+        additional rewrites substitute for the original path everywhere
+        in the files, in the code and in the strings alike; a module
+        path in the expression part of an f-string is code, and is
+        rewritten to the alias - verified by running the converted
+        plugins."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path, subrole_path = self.create_plugin_test_tree(top)
+            # the main role utility has a run() function
+            (role_path / "module_utils" / "mainutil.py").write_text(
+                "def run():\n    return 'mainutil.run() called'\n"
+            )
+            # the main role plugin holds only the aliased import - no
+            # additional rewrite is recorded for the module in its pass
+            # - and a module path in a string literal, which keeps the
+            # original path
+            (role_path / "library" / "mainmod.py").write_text(
+                "import ansible.module_utils.metrics.mainutil as u\n"
+                "assert u.run() == 'mainutil.run() called'\n"
+                "MODSRC = 'ansible.module_utils.metrics.mainutil.run'\n"
+            )
+            # the sub-role plugin holds an unaliased import too - which
+            # records the additional rewrite applied to all the files -
+            # and module paths in the code, in the expression part of an
+            # f-string, and in the string literals, which must keep the
+            # collection module path the additional rewrite put there
+            (subrole_path / "library" / "pcp_push.py").write_text(
+                "import ansible.module_utils.metrics.mainutil\n"
+                "import ansible.module_utils.metrics.mainutil as u\n"
+                "assert u.run() == 'mainutil.run() called'\n"
+                "assert ansible.module_utils.metrics.mainutil.run() =="
+                " 'mainutil.run() called'\n"
+                "MODCODE = 'ansible.module_utils.metrics.mainutil.run'\n"
+                "FMTCODE = f'run={ansible.module_utils.metrics.mainutil.run()}'\n"
+                "FMTPATH = f'path=ansible.module_utils.metrics.mainutil.run'\n"
+                "\n"
+                "\n"
+                "def doc():\n"
+                '    """See ansible.module_utils.metrics.mainutil.run for details,\n'
+                "    and ansible.module_utils.metrics.mainutil as well.\n"
+                '    """\n'
+                "    return 1\n"
+                "\n"
+                "\n"
+                "assert doc() == 1\n"
+            )
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            dest_base_dir.mkdir(parents=True)
+            module_utils_dir = dest_base_dir / "plugins" / "module_utils"
+            copied_plugins = {}
+            main_plugin_files = convert_role_plugins(
+                role_path, dest_base_dir, "metrics", copied_plugins
+            )
+            sub_plugin_files = convert_role_plugins(
+                subrole_path,
+                dest_base_dir,
+                "private_metrics_subrole_pcp",
+                copied_plugins,
+            )
+            config["namespace"] = namespace
+            config["collection"] = collection_name
+            config["dest_path"] = dest_base_dir
+            config["module_utils_dir"] = module_utils_dir
+            config["module_utils"] = gather_module_utils_parts(module_utils_dir)
+            # each role's plugins are rewritten in their own pass, with
+            # their own recorded rewrites - like in convert_role
+            rewrite_plugin_imports(main_plugin_files, role_path, "metrics")
+            rewrite_plugin_imports(
+                sub_plugin_files, subrole_path, "private_metrics_subrole_pcp"
+            )
+            mainutil_path = (
+                "ansible_collections.{0}.{1}.plugins.module_utils."
+                "metrics.mainutil".format(namespace, collection_name)
+            )
+            # the string literal of the alias-only plugin keeps the
+            # original module path - no additional rewrite was recorded
+            # for the module in its pass
+            mainmod = dest_base_dir / "plugins" / "modules" / "mainmod.py"
+            self.assertEqual(
+                mainmod.read_text(),
+                "import {0} as u\n"
+                "assert u.run() == 'mainutil.run() called'\n"
+                "MODSRC = 'ansible.module_utils.metrics.mainutil.run'\n".format(
+                    mainutil_path
+                ),
+            )
+            # the string literals of the sub-role plugin keep the
+            # collection module path the additional rewrite put there,
+            # while the code - including the expression part of the
+            # f-string - is rewritten to the alias
+            pcp_push = dest_base_dir / "plugins" / "modules" / "pcp_push.py"
+            self.assertEqual(
+                pcp_push.read_text(),
+                "import {0}\n"
+                "import {0} as u\n"
+                "assert u.run() == 'mainutil.run() called'\n"
+                "assert u.run() == 'mainutil.run() called'\n"
+                "MODCODE = '{0}.run'\n"
+                "FMTCODE = f'run={{u.run()}}'\n"
+                "FMTPATH = f'path={0}.run'\n"
+                "\n"
+                "\n"
+                "def doc():\n"
+                '    """See {0}.run for details,\n'
+                "    and {0} as well.\n"
+                '    """\n'
+                "    return 1\n"
+                "\n"
+                "\n"
+                "assert doc() == 1\n".format(mainutil_path),
+            )
+            # the plugins run - the references resolve through the names
+            # bound by their imports
+            env = dict(os.environ)
+            # the child interpreter must run with the assertions
+            # enabled - a PYTHONOPTIMIZE of the parent environment
+            # must not disable the assert-based checks of the child
+            env.pop("PYTHONOPTIMIZE", None)
+            env["PYTHONPATH"] = str(dest_base_dir.parents[2])
+            for plugin in (mainmod, pcp_push):
+                result = subprocess.run(
+                    [sys.executable, str(plugin)],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_rewrite_plugin_imports_alias_scope_encoding(self):
+        """The exclusion spans of the alias substitution align with the
+        bytes being edited: the column offsets of the ast are UTF-8
+        byte offsets, while the plugin may be encoded in another source
+        encoding - the substitution parses and edits a consistent UTF-8
+        representation of the file, and encodes the result back to the
+        source encoding.  In a latin-1 encoded plugin, the non-ASCII
+        characters of a string literal shift the spans of everything
+        which follows them on the same line: the code reference right
+        after the string is still rewritten to the alias - it used to
+        be wrongly excluded, keeping the original module path, which
+        does not resolve through the aliased import - and the module
+        path inside a string literal further down the line keeps the
+        original path - it used to be wrongly rewritten to the alias -
+        while the non-ASCII characters are preserved - verified by
+        running the converted plugin."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path, subrole_path = self.create_plugin_test_tree(top)
+            # the main role utility has a run() function
+            (role_path / "module_utils" / "mainutil.py").write_text(
+                "def run():\n    return 'mainutil.run() called'\n"
+            )
+            # 80 accents in the string literal of each line: in latin-1
+            # each one is a single byte, while the ast column offsets
+            # count it as the two bytes of its UTF-8 encoding - they
+            # shift the spans which follow them on the line by 80
+            # bytes; enough code between the accented string and the
+            # path string to push the path string past the shifted end
+            # of the span of the accented string
+            accents = "é" * 80
+            pad = " + ".join(["str(0)"] * 12)
+            # the plugin holds only the aliased import - no additional
+            # rewrite is recorded for the module - a code reference on
+            # the line of the accented string, and a module path inside
+            # a string literal on another such line
+            source = (
+                "# -*- coding: latin-1 -*-\n"
+                "import ansible.module_utils.metrics.mainutil as u\n"
+                "\n"
+                "CALL = '{0}'; RESULT ="
+                " ansible.module_utils.metrics.mainutil.run()\n"
+                "MIXED = '{0}'; PAD = {1}; PATH ="
+                " 'ansible.module_utils.metrics.mainutil.run'\n"
+                "\n"
+                "assert u.run() == 'mainutil.run() called'\n"
+                "assert RESULT == 'mainutil.run() called'\n"
+                "assert PATH == 'ansible.module_utils.metrics.mainutil.run'\n"
+                "assert CALL == MIXED == '{0}'\n"
+            ).format(accents, pad)
+            (subrole_path / "library" / "pcp_push.py").write_bytes(
+                source.encode("latin-1")
+            )
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            dest_base_dir.mkdir(parents=True)
+            module_utils_dir = dest_base_dir / "plugins" / "module_utils"
+            copied_plugins = {}
+            main_plugin_files = convert_role_plugins(
+                role_path, dest_base_dir, "metrics", copied_plugins
+            )
+            sub_plugin_files = convert_role_plugins(
+                subrole_path,
+                dest_base_dir,
+                "private_metrics_subrole_pcp",
+                copied_plugins,
+            )
+            config["namespace"] = namespace
+            config["collection"] = collection_name
+            config["dest_path"] = dest_base_dir
+            config["module_utils_dir"] = module_utils_dir
+            config["module_utils"] = gather_module_utils_parts(module_utils_dir)
+            # each role's plugins are rewritten in their own pass, with
+            # their own recorded rewrites - like in convert_role
+            rewrite_plugin_imports(main_plugin_files, role_path, "metrics")
+            rewrite_plugin_imports(
+                sub_plugin_files, subrole_path, "private_metrics_subrole_pcp"
+            )
+            mainutil_path = (
+                "ansible_collections.{0}.{1}.plugins.module_utils."
+                "metrics.mainutil".format(namespace, collection_name)
+            )
+            # the code reference on the line of the accented string is
+            # rewritten to the alias, the module path inside the string
+            # literal keeps the original path, and the accents are
+            # preserved as the single latin-1 bytes they were
+            pcp_push = dest_base_dir / "plugins" / "modules" / "pcp_push.py"
+            expected = (
+                "# -*- coding: latin-1 -*-\n"
+                "import {0} as u\n"
+                "\n"
+                "CALL = '{1}'; RESULT = u.run()\n"
+                "MIXED = '{1}'; PAD = {2}; PATH ="
+                " 'ansible.module_utils.metrics.mainutil.run'\n"
+                "\n"
+                "assert u.run() == 'mainutil.run() called'\n"
+                "assert RESULT == 'mainutil.run() called'\n"
+                "assert PATH == 'ansible.module_utils.metrics.mainutil.run'\n"
+                "assert CALL == MIXED == '{1}'\n"
+            ).format(mainutil_path, accents, pad)
+            self.assertEqual(pcp_push.read_bytes(), expected.encode("latin-1"))
+            # the plugin runs - the references resolve through the
+            # alias, and the accents decode as latin-1
+            env = dict(os.environ)
+            # the child interpreter must run with the assertions
+            # enabled - a PYTHONOPTIMIZE of the parent environment
+            # must not disable the assert-based checks of the child
+            env.pop("PYTHONOPTIMIZE", None)
+            env["PYTHONPATH"] = str(dest_base_dir.parents[2])
+            result = subprocess.run(
+                [sys.executable, str(pcp_push)],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_rewrite_plugin_imports_alias_scope_shadowed(self):
+        """The alias substitution skips the qualified references inside
+        the functions which bind the alias name - as a parameter or as
+        a local variable, including a parameter of a lambda, and of a
+        function nested in another one: the alias is shadowed there, so
+        the references keep the qualified collection module path, which
+        resolves through the top-level package of the collection, bound
+        by the unaliased import, not through the shadowed name - while
+        the references in the functions which do not bind the alias
+        name are still rewritten to the alias - also in a function with
+        a local aliased import which defines the scope, as in
+        test_rewrite_plugin_imports_alias_scope.  The function scopes
+        and the bindings are identified from the Python syntax of the
+        file - verified by running the converted plugin."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path, subrole_path = self.create_plugin_test_tree(top)
+            # the main role utility has a run() function
+            (role_path / "module_utils" / "mainutil.py").write_text(
+                "def run():\n    return 'mainutil.run() called'\n"
+            )
+            # the sub-role plugin holds an unaliased import too - which
+            # binds the top-level collection package, through which the
+            # qualified references kept in the shadowed functions
+            # resolve - and functions which bind the alias name in
+            # several ways, and functions which do not
+            (subrole_path / "library" / "pcp_push.py").write_text(
+                "import ansible.module_utils.metrics.mainutil\n"
+                "import ansible.module_utils.metrics.mainutil as u\n"
+                "assert u.run() == 'mainutil.run() called'\n"
+                "assert ansible.module_utils.metrics.mainutil.run() =="
+                " 'mainutil.run() called'\n"
+                "\n"
+                "\n"
+                "def param(u):\n"
+                "    # the parameter shadows the alias\n"
+                "    return ansible.module_utils.metrics.mainutil.run() + str(u)\n"
+                "\n"
+                "\n"
+                "def local():\n"
+                "    u = 'shadowed'\n"
+                "    return ansible.module_utils.metrics.mainutil.run() + u\n"
+                "\n"
+                "\n"
+                "def nested():\n"
+                "    def inner(u):\n"
+                "        return ansible.module_utils.metrics.mainutil.run() + str(u)\n"
+                "    assert inner(1) == 'mainutil.run() called1'\n"
+                "    return ansible.module_utils.metrics.mainutil.run()\n"
+                "\n"
+                "\n"
+                "def clean(x):\n"
+                "    # does not bind the alias name - the reference is rewritten\n"
+                "    return ansible.module_utils.metrics.mainutil.run() + str(x)\n"
+                "\n"
+                "\n"
+                "LAMBDA = lambda u: ansible.module_utils.metrics.mainutil.run()"
+                " + str(u)\n"
+                "\n"
+                "def localimport():\n"
+                "    import ansible.module_utils.metrics.mainutil as u\n"
+                "    return ansible.module_utils.metrics.mainutil.run() + u.run()\n"
+                "\n"
+                "assert param(2) == 'mainutil.run() called2'\n"
+                "assert local() == 'mainutil.run() calledshadowed'\n"
+                "assert nested() == 'mainutil.run() called'\n"
+                "assert clean(3) == 'mainutil.run() called3'\n"
+                "assert LAMBDA(4) == 'mainutil.run() called4'\n"
+                "assert localimport() == 'mainutil.run() called"
+                "mainutil.run() called'\n"
+            )
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            dest_base_dir.mkdir(parents=True)
+            module_utils_dir = dest_base_dir / "plugins" / "module_utils"
+            copied_plugins = {}
+            main_plugin_files = convert_role_plugins(
+                role_path, dest_base_dir, "metrics", copied_plugins
+            )
+            sub_plugin_files = convert_role_plugins(
+                subrole_path,
+                dest_base_dir,
+                "private_metrics_subrole_pcp",
+                copied_plugins,
+            )
+            config["namespace"] = namespace
+            config["collection"] = collection_name
+            config["dest_path"] = dest_base_dir
+            config["module_utils_dir"] = module_utils_dir
+            config["module_utils"] = gather_module_utils_parts(module_utils_dir)
+            # each role's plugins are rewritten in their own pass, with
+            # their own recorded rewrites - like in convert_role
+            rewrite_plugin_imports(main_plugin_files, role_path, "metrics")
+            rewrite_plugin_imports(
+                sub_plugin_files, subrole_path, "private_metrics_subrole_pcp"
+            )
+            mainutil_path = (
+                "ansible_collections.{0}.{1}.plugins.module_utils."
+                "metrics.mainutil".format(namespace, collection_name)
+            )
+            # the references inside the functions which bind the alias
+            # name keep the qualified collection module path - also the
+            # function which binds it through an import of its own -
+            # and the ones in the other functions, and at the module
+            # level, are rewritten to the alias
+            pcp_push = dest_base_dir / "plugins" / "modules" / "pcp_push.py"
+            self.assertEqual(
+                pcp_push.read_text(),
+                "import {0}\n"
+                "import {0} as u\n"
+                "assert u.run() == 'mainutil.run() called'\n"
+                "assert u.run() == 'mainutil.run() called'\n"
+                "\n"
+                "\n"
+                "def param(u):\n"
+                "    # the parameter shadows the alias\n"
+                "    return {0}.run() + str(u)\n"
+                "\n"
+                "\n"
+                "def local():\n"
+                "    u = 'shadowed'\n"
+                "    return {0}.run() + u\n"
+                "\n"
+                "\n"
+                "def nested():\n"
+                "    def inner(u):\n"
+                "        return {0}.run() + str(u)\n"
+                "    assert inner(1) == 'mainutil.run() called1'\n"
+                "    return u.run()\n"
+                "\n"
+                "\n"
+                "def clean(x):\n"
+                "    # does not bind the alias name - the reference is rewritten\n"
+                "    return u.run() + str(x)\n"
+                "\n"
+                "\n"
+                "LAMBDA = lambda u: {0}.run() + str(u)\n"
+                "\n"
+                "def localimport():\n"
+                "    import {0} as u\n"
+                "    return {0}.run() + u.run()\n"
+                "\n"
+                "assert param(2) == 'mainutil.run() called2'\n"
+                "assert local() == 'mainutil.run() calledshadowed'\n"
+                "assert nested() == 'mainutil.run() called'\n"
+                "assert clean(3) == 'mainutil.run() called3'\n"
+                "assert LAMBDA(4) == 'mainutil.run() called4'\n"
+                "assert localimport() == 'mainutil.run() called"
+                "mainutil.run() called'\n".format(mainutil_path),
+            )
+            # the plugin runs - the references resolve, through the
+            # alias where it is not shadowed, and through the top-level
+            # package where it is
+            env = dict(os.environ)
+            # the child interpreter must run with the assertions
+            # enabled - a PYTHONOPTIMIZE of the parent environment
+            # must not disable the assert-based checks of the child
+            env.pop("PYTHONOPTIMIZE", None)
+            env["PYTHONPATH"] = str(dest_base_dir.parents[2])
+            result = subprocess.run(
+                [sys.executable, str(pcp_push)],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_rewrite_plugin_imports_alias_scope_conditional(self):
+        """An aliased import inside a conditional compound-statement
+        line, like `if condition: import ... as alias`, does not make
+        the later file references appear unconditionally in scope: the
+        alias is bound only when the condition holds, and only within
+        the inline suite of the statement, which ends at the end of the
+        line - the references after the line are not guaranteed to be
+        preceded by the import, so they keep the qualified collection
+        module path, which resolves through the top-level package of
+        the collection, bound by the unaliased import, the way the
+        original path resolved in the source.  A local import on its
+        own line inside a block still scopes to the block - verified by
+        running the converted plugin with the condition of the
+        compound-statement line not holding."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path, subrole_path = self.create_plugin_test_tree(top)
+            # the main role utility has a run() function
+            (role_path / "module_utils" / "mainutil.py").write_text(
+                "def run():\n    return 'mainutil.run() called'\n"
+            )
+            # the unaliased import binds the top-level collection
+            # package, which the qualified references resolve through;
+            # the local aliased import inside the `if True:` block
+            # scopes to the block; the aliased import inside the
+            # conditional compound-statement line `if COND: import ...
+            # as c` binds c only when COND holds - the references after
+            # the line are not guaranteed to be preceded by it
+            (subrole_path / "library" / "pcp_push.py").write_text(
+                "import ansible.module_utils.metrics.mainutil\n"
+                "COND = False\n"
+                "\n"
+                "if True:\n"
+                "    import ansible.module_utils.metrics.mainutil as u\n"
+                "    assert ansible.module_utils.metrics.mainutil.run() =="
+                " 'mainutil.run() called'\n"
+                "\n"
+                "assert ansible.module_utils.metrics.mainutil.run() =="
+                " 'mainutil.run() called'\n"
+                "\n"
+                "if COND: import ansible.module_utils.metrics.mainutil as c\n"
+                "assert ansible.module_utils.metrics.mainutil.run() =="
+                " 'mainutil.run() called'\n"
+            )
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            dest_base_dir.mkdir(parents=True)
+            module_utils_dir = dest_base_dir / "plugins" / "module_utils"
+            copied_plugins = {}
+            main_plugin_files = convert_role_plugins(
+                role_path, dest_base_dir, "metrics", copied_plugins
+            )
+            sub_plugin_files = convert_role_plugins(
+                subrole_path,
+                dest_base_dir,
+                "private_metrics_subrole_pcp",
+                copied_plugins,
+            )
+            config["namespace"] = namespace
+            config["collection"] = collection_name
+            config["dest_path"] = dest_base_dir
+            config["module_utils_dir"] = module_utils_dir
+            config["module_utils"] = gather_module_utils_parts(module_utils_dir)
+            # each role's plugins are rewritten in their own pass, with
+            # their own recorded rewrites - like in convert_role
+            rewrite_plugin_imports(main_plugin_files, role_path, "metrics")
+            rewrite_plugin_imports(
+                sub_plugin_files, subrole_path, "private_metrics_subrole_pcp"
+            )
+            mainutil_path = (
+                "ansible_collections.{0}.{1}.plugins.module_utils."
+                "metrics.mainutil".format(namespace, collection_name)
+            )
+            pcp_push = dest_base_dir / "plugins" / "modules" / "pcp_push.py"
+            # the reference within the block of the local import is
+            # rewritten to the alias, the references after the block
+            # and after the conditional compound-statement line keep
+            # the qualified collection module path
+            self.assertEqual(
+                pcp_push.read_text(),
+                "import {0}\n"
+                "COND = False\n"
+                "\n"
+                "if True:\n"
+                "    import {0} as u\n"
+                "    assert u.run() == 'mainutil.run() called'\n"
+                "\n"
+                "assert {0}.run() == 'mainutil.run() called'\n"
+                "\n"
+                "if COND: import {0} as c\n"
+                "assert {0}.run() == 'mainutil.run() called'\n".format(mainutil_path),
+            )
+            # the plugin runs - the conditional import did not bind its
+            # alias, and the references resolve through the unaliased
+            # import
+            env = dict(os.environ)
+            # the child interpreter must run with the assertions
+            # enabled - a PYTHONOPTIMIZE of the parent environment
+            # must not disable the assert-based checks of the child
+            env.pop("PYTHONOPTIMIZE", None)
+            env["PYTHONPATH"] = str(dest_base_dir.parents[2])
+            result = subprocess.run(
+                [sys.executable, str(pcp_push)],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_rewrite_plugin_imports_alias_scope_rebound(self):
+        """A module-level assignment which rebinds the name of the
+        alias of an aliased import ends the scope of the alias: the
+        references after the rebinding do not resolve to the module of
+        the import anymore, so they keep the qualified collection
+        module path, which resolves through the top-level package of
+        the collection, bound by the unaliased import - while the
+        references between the import and the rebinding are still
+        rewritten to the alias.  A plugin which only uses the alias,
+        with no rebinding, keeps its references rewritten to the alias
+        and its import path updated."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path = top / "src" / "linux-system-roles" / "metrics"
+            (role_path / "module_utils").mkdir(parents=True)
+            (role_path / "module_utils" / "mainutil.py").write_text(
+                "def run():\n    return 'mainutil.run() called'\n"
+            )
+            library = role_path / "library"
+            library.mkdir(parents=True)
+            # the plugin with the rebinding: the reference after it
+            # keeps the qualified collection module path
+            (library / "pushmod.py").write_text(
+                "import ansible.module_utils.metrics.mainutil\n"
+                "import ansible.module_utils.metrics.mainutil as u\n"
+                "\n"
+                "BEFORE = ansible.module_utils.metrics.mainutil.run()\n"
+                "MID = u.run()\n"
+                "\n"
+                "u = 'rebound'\n"
+                "\n"
+                "AFTER = ansible.module_utils.metrics.mainutil.run()\n"
+                "\n"
+                "assert BEFORE == 'mainutil.run() called'\n"
+                "assert MID == 'mainutil.run() called'\n"
+                "assert AFTER == 'mainutil.run() called'\n"
+                "assert u == 'rebound'\n"
+            )
+            # the plugin which only uses the alias, with no rebinding
+            (library / "usealias.py").write_text(
+                "import ansible.module_utils.metrics.mainutil as u\n"
+                "\n"
+                "assert u.run() == 'mainutil.run() called'\n"
+            )
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            dest_base_dir.mkdir(parents=True)
+            module_utils_dir = dest_base_dir / "plugins" / "module_utils"
+            copied_plugins = {}
+            plugin_files = convert_role_plugins(
+                role_path, dest_base_dir, "metrics", copied_plugins
+            )
+            config["namespace"] = namespace
+            config["collection"] = collection_name
+            config["dest_path"] = dest_base_dir
+            config["module_utils_dir"] = module_utils_dir
+            config["module_utils"] = gather_module_utils_parts(module_utils_dir)
+            config["additional_rewrites"] = []
+            rewrite_plugin_imports(plugin_files, role_path, "metrics")
+            # the references between the import and the rebinding are
+            # rewritten to the alias; the reference after the
+            # rebinding keeps the qualified collection module path
+            mainutil_path = (
+                "ansible_collections.{0}.{1}.plugins.module_utils."
+                "metrics.mainutil".format(namespace, collection_name)
+            )
+            self.assertEqual(
+                (dest_base_dir / "plugins" / "modules" / "pushmod.py").read_text(),
+                "import {0}\n"
+                "import {0} as u\n"
+                "\n"
+                "BEFORE = u.run()\n"
+                "MID = u.run()\n"
+                "\n"
+                "u = 'rebound'\n"
+                "\n"
+                "AFTER = {0}.run()\n"
+                "\n"
+                "assert BEFORE == 'mainutil.run() called'\n"
+                "assert MID == 'mainutil.run() called'\n"
+                "assert AFTER == 'mainutil.run() called'\n"
+                "assert u == 'rebound'\n".format(mainutil_path),
+            )
+            # the plugin which only uses the alias, with no rebinding,
+            # is rewritten as before - its import path is updated, and
+            # its references are rewritten to the alias
+            self.assertEqual(
+                (dest_base_dir / "plugins" / "modules" / "usealias.py").read_text(),
+                "import {0} as u\n"
+                "\n"
+                "assert u.run() == 'mainutil.run() called'\n".format(mainutil_path),
+            )
+            # both converted plugins run - the reference after the
+            # rebinding resolves through the top-level package of the
+            # collection, and the alias-only plugin through its alias
+            for plugin in ("pushmod.py", "usealias.py"):
+                env = dict(os.environ)
+                # the child interpreter must run with the assertions
+                # enabled - a PYTHONOPTIMIZE of the parent environment
+                # must not disable the assert-based checks of the child
+                env.pop("PYTHONOPTIMIZE", None)
+                env["PYTHONPATH"] = str(dest_base_dir.parents[2])
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        str(dest_base_dir / "plugins" / "modules" / plugin),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_child_interpreter_assertions_enabled(self):
+        """The child interpreters which run the converted plugins run
+        with the assertions enabled: the environment of the parent
+        process is copied for them, with the PYTHONPATH of the
+        collection, and a PYTHONOPTIMIZE of the parent environment
+        would disable the assert-based checks of the child plugins - a
+        failing assert of a child interpreter must fail it.  See the
+        environment setups of the child interpreters throughout this
+        test file, which remove the PYTHONOPTIMIZE of the copied
+        environment."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            plugin = Path(tmpdir) / "plugin.py"
+            # a failing assert - the child interpreter fails on it only
+            # if its assertions are enabled
+            plugin.write_text("assert 1 == 2\n")
+            # a parent environment with the assertions disabled - the
+            # environment setup of the child interpreter must not pass
+            # the PYTHONOPTIMIZE on to it
+            env = dict(os.environ, PYTHONOPTIMIZE="1")
+            env.pop("PYTHONOPTIMIZE", None)
+            result = subprocess.run(
+                [sys.executable, str(plugin)],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertNotEqual(result.returncode, 0)
+
+    def test_rewrite_plugin_imports_module_name_boundaries(self):
+        """The references to the original module path are rewritten for
+        the complete module name only: a longer identifier which
+        continues with an identifier character, like the underscore in
+        util0_extra, is a different module and is not rewritten through
+        the prefix util0, while a dot after the module name, like in
+        util0.run(), references an attribute of the module and is
+        rewritten."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path = top / "src" / "linux-system-roles" / "metrics"
+            library = role_path / "library"
+            library.mkdir(parents=True)
+            (library / "mod0.py").write_text("import ansible.module_utils.util0\n")
+            # mod1.py is processed after mod0.py, so its references are
+            # rewritten using the rewrite recorded for the import in
+            # mod0.py: util0_extra is not a utility of the role - the
+            # reference to it must be left unchanged - while run() is an
+            # attribute of util0 - the reference to it is rewritten
+            (library / "mod1.py").write_text(
+                "ansible.module_utils.util0_extra.hello()\n"
+                "ansible.module_utils.util0.run()\n"
+                "MODPATH_EXTRA = 'ansible.module_utils.util0_extra'\n"
+            )
+            module_utils = role_path / "module_utils"
+            module_utils.mkdir()
+            (module_utils / "util0.py").write_text("# util0\n")
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            module_utils_dir = dest_base_dir / "plugins" / "module_utils"
+            copied_plugins = {}
+            plugin_files = convert_role_plugins(
+                role_path, dest_base_dir, "metrics", copied_plugins
+            )
+            config["namespace"] = namespace
+            config["collection"] = collection_name
+            config["dest_path"] = dest_base_dir
+            config["module_utils_dir"] = module_utils_dir
+            config["module_utils"] = gather_module_utils_parts(module_utils_dir)
+            config["additional_rewrites"] = []
+            rewrite_plugin_imports(plugin_files, role_path, "metrics")
+            coll_path = (
+                "ansible_collections.{0}.{1}.plugins.module_utils.metrics.util0".format(
+                    namespace, collection_name
+                )
+            )
+            self.assertEqual(
+                (dest_base_dir / "plugins" / "modules" / "mod0.py").read_text(),
+                "import {0}\n".format(coll_path),
+            )
+            # the reference to the attribute of the module is rewritten,
+            # the reference to the longer module name is not
+            self.assertEqual(
+                (dest_base_dir / "plugins" / "modules" / "mod1.py").read_text(),
+                "ansible.module_utils.util0_extra.hello()\n"
+                "{0}.run()\n"
+                "MODPATH_EXTRA = 'ansible.module_utils.util0_extra'\n".format(
+                    coll_path
+                ),
+            )
+
+    def test_rewrite_plugin_imports_shared(self):
+        """A plugin with the same content in the main role and in a
+        sub-role is shared - but the import rewriting is role-dependent,
+        because the module_utils of each role are relocated to a
+        role-specific directory of the collection: when the converted
+        contents differ, the conflict is reported and the version of the
+        first role is kept - a plugin with a single name cannot have
+        several destinations in the collection.  When the converted
+        contents are the same, the shared destination is accepted."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path, subrole_path = self.create_plugin_test_tree(top)
+            # each role has its own myutil - they are relocated to different
+            # role-specific directories of the collection
+            (role_path / "module_utils" / "myutil.py").write_text("# main util\n")
+            (subrole_path / "module_utils" / "myutil.py").write_text("# sub util\n")
+            # a module with the same content in both roles, importing the
+            # module_utils of the role - the converted contents differ
+            for path in (role_path, subrole_path):
+                (path / "library" / "sharedmod.py").write_text(
+                    "import ansible.module_utils.myutil\n"
+                )
+            # a module with the same content in both roles, without any
+            # module_utils import - the converted contents are the same
+            for path in (role_path, subrole_path):
+                (path / "library" / "plainmod.py").write_text("# plain module\n")
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            dest_base_dir.mkdir(parents=True)
+            module_utils_dir = dest_base_dir / "plugins" / "module_utils"
+            # config must be set before the rewriting - the original
+            # content of a plugin shared by several roles is recorded by
+            # the rewriting, keyed by the resolved target of the file -
+            # see _plugin_file_key
+            config["namespace"] = namespace
+            config["collection"] = collection_name
+            config["dest_path"] = dest_base_dir
+            config["module_utils_dir"] = module_utils_dir
+            copied_plugins = {}
+            shared_content = {}
+            plugin_roles = {}
+            main_files = convert_role_plugins(
+                role_path, dest_base_dir, "metrics", copied_plugins
+            )
+            sub_files = convert_role_plugins(
+                subrole_path,
+                dest_base_dir,
+                "private_metrics_subrole_pcp",
+                copied_plugins,
+            )
+            config["module_utils"] = gather_module_utils_parts(module_utils_dir)
+            config["additional_rewrites"] = []
+            rewrite_plugin_imports(
+                main_files, role_path, "metrics", shared_content, plugin_roles
+            )
+            with self.assertLogs(level="ERROR") as cm:
+                rewrite_plugin_imports(
+                    sub_files,
+                    subrole_path,
+                    "private_metrics_subrole_pcp",
+                    shared_content,
+                    plugin_roles,
+                )
+            # the conflict is reported for the module whose converted
+            # content differs, and the version of the main role is kept
+            self.assertTrue(
+                any(
+                    "sharedmod.py" in msg
+                    and "private_metrics_subrole_pcp" in msg
+                    and "metrics" in msg
+                    for msg in cm.output
+                ),
+                cm.output,
+            )
+            # no conflict is reported for the module whose converted content
+            # is the same
+            self.assertFalse(any("plainmod" in msg for msg in cm.output), cm.output)
+            modules_dir = dest_base_dir / "plugins" / "modules"
+            self.assertEqual(
+                (modules_dir / "sharedmod.py").read_text(),
+                "import ansible_collections.{0}.{1}.plugins.module_utils."
+                "metrics.myutil\n".format(namespace, collection_name),
+            )
+            self.assertEqual(
+                (modules_dir / "plainmod.py").read_text(), "# plain module\n"
+            )
+            # the module_utils of both roles are present in their
+            # role-specific directories
+            self.assertTrue((module_utils_dir / "metrics" / "myutil.py").is_file())
+            self.assertTrue(
+                (
+                    module_utils_dir / "private_metrics_subrole_pcp" / "myutil.py"
+                ).is_file()
+            )
+
+    def test_rewrite_plugin_imports_shared_symlink(self):
+        """A plugin shared by the main role and a sub-role, and reached
+        both through a symlink and through the target of the symlink,
+        keeps one ownership record, keyed by the resolved target of the
+        file: the conflict between the role-dependent conversions of the
+        two roles is detected before the file is written, so that
+        processing the symlink of the second role does not overwrite the
+        target, which is shared with the first role, with a mix of the
+        conversions of the two roles."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path, subrole_path = self.create_plugin_test_tree(top)
+            # each role has its own myutil - they are relocated to
+            # different role-specific directories of the collection
+            (role_path / "module_utils" / "myutil.py").write_text("# main util\n")
+            (subrole_path / "module_utils" / "myutil.py").write_text("# sub util\n")
+            # subonly is provided by the sub-role only
+            (subrole_path / "module_utils" / "subonly.py").write_text("# subonly\n")
+            # a utility of a sub-directory of module_utils, with the same
+            # content in both roles - the sub-directories are shared by
+            # the roles in the collection - importing a utility of each
+            # role and a utility of the sub-role only, so that the
+            # conversions of the two roles differ
+            x_content = (
+                "import ansible.module_utils.myutil\n"
+                "import ansible.module_utils.subonly\n"
+            )
+            for path in (role_path, subrole_path):
+                (path / "module_utils" / "subdir").mkdir()
+                (path / "module_utils" / "subdir" / "x.py").write_text(x_content)
+                # a symlink to the utility of the sub-directory - it is
+                # relocated under the role-specific directory of the
+                # collection, with its target rewritten to the shared
+                # sub-directory file - see _relocated_link_target
+                (path / "module_utils" / "util0.py").symlink_to("subdir/x.py")
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            dest_base_dir.mkdir(parents=True)
+            module_utils_dir = dest_base_dir / "plugins" / "module_utils"
+            # config must be set before the rewriting - see _plugin_file_key
+            config["namespace"] = namespace
+            config["collection"] = collection_name
+            config["dest_path"] = dest_base_dir
+            config["module_utils_dir"] = module_utils_dir
+            copied_plugins = {}
+            shared_content = {}
+            plugin_roles = {}
+            main_files = convert_role_plugins(
+                role_path, dest_base_dir, "metrics", copied_plugins
+            )
+            sub_files = convert_role_plugins(
+                subrole_path,
+                dest_base_dir,
+                "private_metrics_subrole_pcp",
+                copied_plugins,
+            )
+            config["module_utils"] = gather_module_utils_parts(module_utils_dir)
+            config["additional_rewrites"] = []
+            rewrite_plugin_imports(
+                main_files, role_path, "metrics", shared_content, plugin_roles
+            )
+            x = module_utils_dir / "subdir" / "x.py"
+            expected_metrics = (
+                "import ansible_collections.{0}.{1}.plugins.module_utils."
+                "metrics.myutil\nimport ansible.module_utils.subonly\n".format(
+                    namespace, collection_name
+                )
+            )
+            # the conversion of the main role was written through its
+            # symlink to the shared target
+            self.assertEqual(x.read_text(), expected_metrics)
+            with self.assertLogs(level="ERROR") as cm:
+                rewrite_plugin_imports(
+                    sub_files,
+                    subrole_path,
+                    "private_metrics_subrole_pcp",
+                    shared_content,
+                    plugin_roles,
+                )
+            # the conflict is reported exactly once - the symlink and its
+            # target are two entry points for the same file, which is
+            # processed only once for the sub-role
+            conflicts = [
+                msg
+                for msg in cm.output
+                if "are rewritten differently" in msg
+                and "metrics" in msg
+                and "private_metrics_subrole_pcp" in msg
+            ]
+            self.assertEqual(len(conflicts), 1, cm.output)
+            # the version of the main role is kept - the conversions of
+            # the sub-role did not leak into the shared target through
+            # its symlink
+            self.assertEqual(x.read_text(), expected_metrics)
+            self.assertNotIn("private_metrics_subrole_pcp.", x.read_text())
+            # the symlink of the sub-role still points to the shared
+            # target, which holds the conversion of the main role
+            util0 = module_utils_dir / "private_metrics_subrole_pcp" / "util0.py"
+            self.assertTrue(util0.is_symlink())
+            self.assertTrue(util0.exists())
+            self.assertEqual(util0.read_text(), expected_metrics)
+            # the original content of the shared file was recorded by its
+            # resolved target, so that the conversion of each role is
+            # computed from it
+            self.assertIn(Path(os.path.realpath(x)), shared_content)
+            self.assertEqual(
+                shared_content[Path(os.path.realpath(x))], x_content.encode()
+            )
+
+    def test_rewrite_plugin_imports_external_symlink(self):
+        """Rewriting a plugin which is a symlink to a file outside the
+        collection does not modify the file the link points to: the link
+        is replaced with a regular file holding the rewritten content.
+        A symlink whose target is inside the collection is written
+        through, and the link and its target stay together."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path, subrole_path = self.create_plugin_test_tree(top)
+            # a file outside the role and outside the collection
+            external = top / "shared" / "external_filter.py"
+            external.parent.mkdir()
+            external.write_text("import ansible.module_utils.mainutil\n")
+            # a filter plugin which is a symlink to the external file
+            (role_path / "filter_plugins" / "myfilter.py").symlink_to(external)
+            # a utility which imports another utility, and a symlink to
+            # it - the link target is relocated inside the collection
+            (role_path / "module_utils" / "util0.py").write_text(
+                "import ansible.module_utils.mainutil\n"
+            )
+            (role_path / "module_utils" / "aaa_link.py").symlink_to("util0.py")
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            dest_base_dir.mkdir(parents=True)
+            module_utils_dir = dest_base_dir / "plugins" / "module_utils"
+            # config must be set before the rewriting - see _plugin_file_key
+            config["namespace"] = namespace
+            config["collection"] = collection_name
+            config["dest_path"] = dest_base_dir
+            config["module_utils_dir"] = module_utils_dir
+            copied_plugins = {}
+            shared_content = {}
+            plugin_roles = {}
+            plugin_files = convert_role_plugins(
+                role_path, dest_base_dir, "metrics", copied_plugins
+            )
+            config["module_utils"] = gather_module_utils_parts(module_utils_dir)
+            config["additional_rewrites"] = []
+            with self.assertLogs(level="WARNING") as cm:
+                rewrite_plugin_imports(
+                    plugin_files,
+                    role_path,
+                    "metrics",
+                    shared_content,
+                    plugin_roles,
+                )
+            # the external symlink is reported
+            self.assertTrue(
+                any(
+                    "points outside the collection" in msg and "myfilter.py" in msg
+                    for msg in cm.output
+                ),
+                cm.output,
+            )
+            # the file the link points to is not modified
+            self.assertEqual(
+                external.read_text(), "import ansible.module_utils.mainutil\n"
+            )
+            # the plugin in the collection is a regular file with the
+            # rewritten content
+            myfilter = dest_base_dir / "plugins" / "filter" / "myfilter.py"
+            self.assertFalse(myfilter.is_symlink())
+            self.assertEqual(
+                myfilter.read_text(),
+                "import ansible_collections.{0}.{1}.plugins.module_utils."
+                "metrics.mainutil\n".format(namespace, collection_name),
+            )
+            # the symlink whose target is inside the collection is kept,
+            # and its target was rewritten through the link
+            aaa_link = module_utils_dir / "metrics" / "aaa_link.py"
+            self.assertTrue(aaa_link.is_symlink())
+            self.assertTrue(aaa_link.exists())
+            self.assertEqual(
+                (module_utils_dir / "metrics" / "util0.py").read_text(),
+                "import ansible_collections.{0}.{1}.plugins.module_utils."
+                "metrics.mainutil\n".format(namespace, collection_name),
+            )
+            self.assertEqual(
+                aaa_link.read_text(),
+                (module_utils_dir / "metrics" / "util0.py").read_text(),
             )
 
     def create_test_tree(self, top, template, params, ext, is_vertical=True):
@@ -628,6 +3843,69 @@ class LSRRole2Collection(unittest.TestCase):
         )
         shutil.rmtree(coll_path)
 
+    def test_gather_module_utils_parts_roles(self):
+        """gather_module_utils_parts retains the source-role ownership
+        of the module_utils parts when the utilities of the several
+        roles of the conversion are combined in the collection: the
+        parts below a role-specific directory - the flat module_utils
+        files of that role - are owned by the role, while the parts of
+        the shared module_utils sub-directories are owned by no single
+        role - see ModuleUtilsParts.owner."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            module_utils_dir = dest_base_dir / "plugins" / "module_utils"
+            # the role-specific directories of the main role and of a
+            # sub-role, holding their flat module_utils files
+            for role, util in (
+                (rolename, "util0"),
+                ("private_metrics_subrole_pcp", "subutil"),
+            ):
+                util_path = module_utils_dir / role / (util + ".py")
+                util_path.parent.mkdir(parents=True)
+                util_path.touch()
+            # a shared module_utils sub-directory, provided by any role
+            (module_utils_dir / "pkg0" / "__init__.py").parent.mkdir(parents=True)
+            (module_utils_dir / "pkg0" / "__init__.py").touch()
+            (module_utils_dir / "pkg0" / "helper.py").touch()
+            roles = (rolename, "private_metrics_subrole_pcp")
+            module_utils = gather_module_utils_parts(module_utils_dir, roles)
+            # the parts of each utility file, as before
+            self.assertEqual(
+                sorted(module_utils),
+                [
+                    [b"pkg0"],
+                    [b"pkg0", b"helper"],
+                    [b"private_metrics_subrole_pcp", b"subutil"],
+                    [bytes(rolename, "utf-8"), b"util0"],
+                ],
+            )
+            # the ownership of each part: the parts below a role-specific
+            # directory are owned by that role, the shared
+            # sub-directories by no single role, and parts which are not
+            # in the inventory at all by nobody
+            self.assertEqual(
+                module_utils.owner([bytes(rolename, "utf-8"), b"util0"]),
+                bytes(rolename, "utf-8"),
+            )
+            self.assertEqual(
+                module_utils.owner([b"private_metrics_subrole_pcp", b"subutil"]),
+                b"private_metrics_subrole_pcp",
+            )
+            self.assertIsNone(module_utils.owner([b"pkg0"]))
+            self.assertIsNone(module_utils.owner([b"pkg0", b"helper"]))
+            self.assertIsNone(module_utils.owner([b"notarole", b"util0"]))
+            # without the roles of the conversion, every part is owned by
+            # no single role
+            module_utils = gather_module_utils_parts(module_utils_dir)
+            self.assertIsNone(module_utils.owner([bytes(rolename, "utf-8"), b"util0"]))
+
     def test_import_replace(self):
         module_names = ["util0", "util1"]
         src_module_utils = []
@@ -644,23 +3922,37 @@ class LSRRole2Collection(unittest.TestCase):
         dest_module_dir_core.mkdir(parents=True, exist_ok=True)
         dest_module_utils = []
         for mn in module_names:
-            _dest_module_util = dest_module_dir_core / mn
+            # the flat utility files of the role are relocated to its
+            # role-specific directory of the collection
+            _dest_module_util = dest_module_dir_core / rolename / (mn + ".py")
+            _dest_module_util.parent.mkdir(parents=True, exist_ok=True)
             _dest_module_util.touch(exist_ok=True)
             dest_module_utils.append(_dest_module_util)
         input = bytes(
-            "import os\nimport ansible.module_utils.{0}  # noqa:E501\nimport ansible.module_utils.{1} as local1  # noqa:E501\nimport re\n".format(
-                module_names[0], module_names[1]
-            ),
+            "import os\n"
+            # a comma-separated import: only the ansible.module_utils
+            # clause is resolved, the plain modules are left unchanged,
+            # and the alias is preserved
+            "import os, ansible.module_utils.{0} as myutil\n"
+            "import ansible.module_utils.{0}, re  # noqa:E501\n"
+            "import ansible.module_utils.{1} as local1  # noqa:E501\n"
+            # a multiline import, spread over several lines by backslash
+            # line continuations - parsed as one complete statement
+            "import sys, \\\n"
+            "    ansible.module_utils.{1} as u2\n"
+            "import re\n".format(module_names[0], module_names[1]),
             "utf-8",
         )
         expected = bytes(
-            "import os\nimport ansible_collections.{0}.{1}.plugins.module_utils.{2}  # noqa:E501\nimport ansible_collections.{0}.{1}.plugins.module_utils.{3} as local1  # noqa:E501\nimport re\n".format(
-                namespace, collection_name, module_names[0], module_names[1]
+            "import os\n"
+            "import os, ansible_collections.{0}.{1}.plugins.module_utils.{2}.{3} as myutil\n"
+            "import ansible_collections.{0}.{1}.plugins.module_utils.{2}.{3}, re  # noqa:E501\n"
+            "import ansible_collections.{0}.{1}.plugins.module_utils.{2}.{4} as local1  # noqa:E501\n"
+            "import sys, ansible_collections.{0}.{1}.plugins.module_utils.{2}.{4} as u2\n"
+            "import re\n".format(
+                namespace, collection_name, rolename, module_names[0], module_names[1]
             ),
             "utf-8",
-        )
-        IMPORT_RE = re.compile(
-            rb"(\bimport) (ansible\.module_utils\.)(\S+)(.*)(\s+#.+|.*)$", flags=re.M
         )
         config["namespace"] = namespace
         config["collection"] = collection_name
@@ -669,16 +3961,45 @@ class LSRRole2Collection(unittest.TestCase):
         config["dest_path"] = dest_base_dir
         config["module_utils_dir"] = dest_module_dir_core
         config["module_utils"] = [
-            [b"util0"],
-            [b"util1"],
+            [bytes(rolename, "utf-8"), b"util0"],
+            [bytes(rolename, "utf-8"), b"util1"],
         ]
         config["additional_rewrites"] = []
+        config["alias_rewrites"] = []
         output = IMPORT_RE.sub(import_replace, input)
         self.assertEqual(output, expected)
+        # the explicitly aliased imports recorded their alias rewrites -
+        # including the ones in the comma-separated and the multiline
+        # imports - the references to their modules within the scope of
+        # each alias are rewritten to the alias - see _rewrite_alias_scope
+        coll_util1 = bytes(
+            "ansible_collections.{0}.{1}.plugins.module_utils."
+            "{2}.util1".format(namespace, collection_name, rolename),
+            "utf-8",
+        )
+        coll_util0 = bytes(
+            "ansible_collections.{0}.{1}.plugins.module_utils."
+            "{2}.util0".format(namespace, collection_name, rolename),
+            "utf-8",
+        )
+        self.assertEqual(
+            config["alias_rewrites"],
+            [
+                (b"ansible.module_utils.util0", coll_util0, b"myutil"),
+                (b"ansible.module_utils.util1", coll_util1, b"local1"),
+                (b"ansible.module_utils.util1", coll_util1, b"u2"),
+            ],
+        )
         shutil.rmtree(src_module_dir_core)
         shutil.rmtree(dest_module_dir_core)
 
     def test_from_replace(self):
+        """Rewrite the `from ansible.module_utils.ROLE... import ...`
+        imports to use the collection module_utils, using the production
+        FROM_RE matcher - see rewrite_plugin_imports.  A comma-separated
+        import list is preserved as is: FROM_RE passes only the first
+        name of the list, with its trailing comma, to from_replace, which
+        rewrites the module path and keeps the list unchanged."""
         module_name = "util0"
         src_module_dir = Path(src_path) / rolename / "module_utils" / module_name
         src_module_dir.mkdir(parents=True, exist_ok=True)
@@ -700,6 +4021,7 @@ class LSRRole2Collection(unittest.TestCase):
                 # pylint: disable=import-error, no-name-in-module
                 {0}.basic import AnsibleModule
                 {0}.{1} import {2}
+                {0}.{1} import {2}, test1
                 {0}.{1} import MyError
                 {0}.{1}.{3} import (
                     ArgUtil,
@@ -723,6 +4045,7 @@ class LSRRole2Collection(unittest.TestCase):
                 # pylint: disable=import-error, no-name-in-module
                 from ansible.module_utils.basic import AnsibleModule
                 {0}.{1}.{2}.plugins.module_utils.{3} import {4}
+                {0}.{1}.{2}.plugins.module_utils.{3} import {4}, test1
                 {0}.{1}.{2}.plugins.module_utils.{3}.__init__ import MyError
                 {0}.{1}.{2}.plugins.module_utils.{3}.{5} import (
                     ArgUtil,
@@ -743,10 +4066,6 @@ class LSRRole2Collection(unittest.TestCase):
             ),
             "utf-8",
         )
-        FROM_RE = re.compile(
-            rb"(\bfrom) (ansible\.module_utils\.?)(\S+)? import (\(*(?:\n|\r\n)?)(.+)(\s+#.+|.*)$",
-            flags=re.M,
-        )
         config["namespace"] = namespace
         config["collection"] = collection_name
         config["role"] = rolename
@@ -765,6 +4084,371 @@ class LSRRole2Collection(unittest.TestCase):
         self.assertEqual(output, expected)
         shutil.rmtree(src_module_dir)
         shutil.rmtree(dest_module_dir)
+
+    def test_from_replace_role_first(self):
+        """A dotted ansible.module_utils import is resolved against the
+        module_utils of the role being converted first - see
+        gather_module_utils_parts, which retains the ownership of each
+        part: a bare name which is a flat utility file of the role is
+        qualified with the role, a bare name which is a sub-directory of
+        its module_utils keeps its bare name - the sub-directories are
+        relocated to the shared collection module_utils - and a bare
+        name which the role does not provide is not resolved against
+        the utilities of another role at all: an external ansible
+        utility - e.g. basic - stays on the original path even when
+        another role of the collection provides a module_utils
+        sub-directory of the same name.  A dotted path which names
+        another role of the collection is an explicit reference to its
+        relocated utilities, and is preserved - rewritten to the
+        collection path of that role."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path = top / "src" / "linux-system-roles" / rolename
+            src_module_dir = role_path / "module_utils"
+            src_module_dir.mkdir(parents=True)
+            # a flat utility file of the role - relocated to the
+            # role-specific directory of the collection
+            (src_module_dir / "util0.py").touch()
+            # a module_utils sub-directory of the role - relocated to
+            # the shared collection module_utils
+            (src_module_dir / "pkg0").mkdir()
+            (src_module_dir / "pkg0" / "__init__.py").touch()
+            # the role provides neither `basic` nor the utilities of the
+            # other role
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            dest_module_dir_core = dest_base_dir / "plugins" / "module_utils"
+            # the role-specific directory of the role, holding its flat
+            # utility file
+            (dest_module_dir_core / rolename / "util0.py").parent.mkdir(parents=True)
+            (dest_module_dir_core / rolename / "util0.py").touch()
+            # the shared sub-directory of the role
+            (dest_module_dir_core / "pkg0" / "__init__.py").parent.mkdir(parents=True)
+            (dest_module_dir_core / "pkg0" / "__init__.py").touch()
+            (dest_module_dir_core / "pkg0" / "helper.py").touch()
+            # a shared sub-directory and a role-specific directory of
+            # another role of the collection
+            (dest_module_dir_core / "basic" / "__init__.py").parent.mkdir(parents=True)
+            (dest_module_dir_core / "basic" / "__init__.py").touch()
+            (dest_module_dir_core / "otherrole" / "theirutil.py").parent.mkdir(
+                parents=True
+            )
+            (dest_module_dir_core / "otherrole" / "theirutil.py").touch()
+            coll_pkg = "ansible_collections.{0}.{1}.plugins.module_utils".format(
+                namespace, collection_name
+            )
+            input = bytes(
+                # the role's own flat utility file - qualified with the
+                # role
+                "from ansible.module_utils.util0 import run\n"
+                "import ansible.module_utils.util0\n"
+                # the role's own sub-directory - the shared collection
+                # module_utils
+                "from ansible.module_utils.pkg0 import helper\n"
+                # an external ansible utility - kept on the original
+                # path, even though another role provides a shared
+                # sub-directory of the same name
+                "from ansible.module_utils.basic import AnsibleModule\n"
+                "import ansible.module_utils.basic\n"
+                # an explicit reference to the utilities of another role
+                # - preserved, rewritten to the collection path of that
+                # role
+                "from ansible.module_utils.otherrole.theirutil import run\n"
+                "import ansible.module_utils.otherrole.theirutil\n"
+                # a bare name of a utility of another role - not
+                # resolved, kept on the original path
+                "from ansible.module_utils.theirutil import run\n",
+                "utf-8",
+            )
+            expected = bytes(
+                f"from {coll_pkg}.{rolename}.util0 import run\n"
+                f"import {coll_pkg}.{rolename}.util0\n"
+                f"from {coll_pkg}.pkg0 import helper\n"
+                "from ansible.module_utils.basic import AnsibleModule\n"
+                "import ansible.module_utils.basic\n"
+                f"from {coll_pkg}.otherrole.theirutil import run\n"
+                f"import {coll_pkg}.otherrole.theirutil\n"
+                "from ansible.module_utils.theirutil import run\n",
+                "utf-8",
+            )
+            config["namespace"] = namespace
+            config["collection"] = collection_name
+            config["role"] = rolename
+            config["src_path"] = role_path
+            config["dest_path"] = dest_base_dir
+            config["module_utils_dir"] = dest_module_dir_core
+            config["module_utils"] = gather_module_utils_parts(
+                dest_module_dir_core, (rolename, "otherrole")
+            )
+            config["additional_rewrites"] = []
+            config["alias_rewrites"] = []
+            # the imports are rewritten in the same order as in
+            # rewrite_plugin_imports: the plain imports first, then the
+            # from-imports
+            output = IMPORT_RE.sub(import_replace, input)
+            output = FROM_RE.sub(from_replace, output)
+            self.assertEqual(output, expected)
+
+    def test_from_replace_root_level_import(self):
+        """Root-level ansible.module_utils imports: each name of the
+        complete import list is resolved independently, and the names are
+        grouped in the source order - only the adjacent names which are
+        resolved to the same package are grouped in one import, so that
+        the imports are emitted in the source order of the names,
+        preserving the order in which from ... import binds the names
+        (e.g. a repeated alias keeps binding the name of the import which
+        bound it in the source): a utility file directly in the
+        module_utils dir of the source role is imported from the
+        role-specific collection package, a module_utils sub-directory of
+        the role from the shared collection module_utils package, while
+        the external ansible utilities are kept on the original path.
+        The parenthesized form, possibly spanning several lines, and the
+        aliases, are supported.  An import whose names are all external
+        is left unchanged; an import whose names are all resolved to the
+        same collection package is rewritten with the original import
+        list preserved verbatim.  The names are separated only on the
+        commas of the import list - not on the commas inside a comment,
+        whose text is never treated as an imported name - and the
+        backslash line continuations of the bare form are parsed as part
+        of one complete statement.  The production FROM_RE does not match
+        the root-level imports at all - verified at the end of this
+        test: they are matched and rewritten by ROOT_FROM_RE and
+        root_from_replace alone, so that a name which resolves to an
+        external ansible utility is not redirected to the collection
+        module_utils even when the converted tree holds a module_utils
+        sub-directory of the same name - see rewrite_plugin_imports."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            role_path = top / "src" / "linux-system-roles" / rolename
+            src_module_dir = role_path / "module_utils"
+            src_module_dir.mkdir(parents=True)
+            for util in ("util0", "util1"):
+                (src_module_dir / (util + ".py")).touch()
+            # a module_utils sub-directory (package) - not role-specific
+            (src_module_dir / "pkg0").mkdir()
+            (src_module_dir / "pkg0" / "__init__.py").touch()
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            dest_module_dir_core = dest_base_dir / "plugins" / "module_utils"
+            # the utility files were copied to plugins/module_utils/ROLE/
+            dest_module_dir = dest_module_dir_core / rolename
+            dest_module_dir.mkdir(parents=True)
+            for util in ("util0", "util1"):
+                (dest_module_dir / (util + ".py")).touch()
+            # pkg0 was copied to plugins/module_utils/pkg0/
+            pkg_dir = dest_module_dir_core / "pkg0"
+            pkg_dir.mkdir()
+            (pkg_dir / "__init__.py").touch()
+
+            coll_pkg = "from ansible_collections.{0}.{1}.plugins.module_utils.{2}".format(  # noqa: E501
+                namespace, collection_name, rolename
+            )
+            shared_pkg = "from ansible_collections.{0}.{1}.plugins.module_utils".format(  # noqa: E501
+                namespace, collection_name
+            )
+            input = bytes(
+                # a single role utility
+                "from ansible.module_utils import util0\n"
+                "from ansible.module_utils import util0  # noqa:E501\n"
+                "from ansible.module_utils import util0 as u\n"
+                # external utilities and other names - unchanged
+                "from ansible.module_utils import basic\n"
+                "from ansible.module_utils import notarole\n"
+                # a module_utils sub-directory of the role - imported
+                # from the shared collection module_utils package
+                "from ansible.module_utils import pkg0\n"
+                "from ansible.module_utils import pkg0 as p\n"
+                # mixed lists - split in the source order of the names,
+                # grouping only the adjacent names of the same package
+                "from ansible.module_utils import util0, basic\n"
+                "from ansible.module_utils import basic, util0\n"
+                "from ansible.module_utils import basic, util1, util0\n"
+                "from ansible.module_utils import util0, pkg0\n"
+                "from ansible.module_utils import pkg0, basic\n"
+                "from ansible.module_utils import basic, pkg0\n"
+                "from ansible.module_utils import util0, pkg0, basic\n"
+                # aliases in a mixed list
+                "from ansible.module_utils import util0 as u, basic as b\n"
+                "from ansible.module_utils import pkg0 as p, basic as b\n"
+                # repeated aliases - the import which binds the alias in
+                # the source keeps binding it after the split
+                "from ansible.module_utils import basic as x, util0 as x\n"
+                "from ansible.module_utils import pkg0 as x, util0 as x\n"
+                # non-adjacent names of the same package - not regrouped
+                "from ansible.module_utils import basic, util0, notarole\n"
+                # a trailing comment on a mixed list - kept on the last
+                # line, with the original separation
+                "from ansible.module_utils import util0, basic  # noqa\n"
+                "from ansible.module_utils import pkg0, basic  # noqa\n"
+                # all the names are role utilities - the original import
+                # list is preserved verbatim
+                "from ansible.module_utils import util0, util1\n"
+                # the parenthesized form, single line
+                "from ansible.module_utils import (util0, basic)\n"
+                "from ansible.module_utils import (util0, util1)\n"
+                "from ansible.module_utils import (pkg0, basic)\n"
+                # the parenthesized form, spanning several lines, with
+                # aliases and a trailing comment
+                "from ansible.module_utils import (\n"
+                "    util0 as u,\n"
+                "    basic,\n"
+                ")  # noqa\n"
+                "from ansible.module_utils import (\n"
+                "    util0,\n"
+                "    util1,\n"
+                ")\n"
+                # a comment with a comma inside the parenthesized form -
+                # the comma does not separate the names, and the text of
+                # the comment is not treated as an imported name
+                "from ansible.module_utils import (\n"
+                "    util0,\n"
+                "    # Note, not another import\n"
+                ")\n"
+                "from ansible.module_utils import (\n"
+                "    basic,\n"
+                "    util0,\n"
+                "    # Note, not another import\n"
+                ")\n"
+                # a backslash line continuation of the bare form - the
+                # whole multiline statement is parsed as one
+                "from ansible.module_utils import basic, \\\n"
+                "    util0\n"
+                "from ansible.module_utils import util0, \\\n"
+                "    util1\n"
+                # an indented mixed import - the second import line keeps
+                # the original indentation
+                "def main():\n"
+                "    from ansible.module_utils import util0, basic\n"
+                "def main():\n"
+                "    from ansible.module_utils import pkg0, basic\n"
+                # a mixed import in a one-line suite - the split imports
+                # are joined into the same statement list, so that the
+                # original one-line suite is preserved, instead of
+                # emitting the suite prefix once per import
+                "def load(): from ansible.module_utils import util0, pkg0\n"
+                "if COND: from ansible.module_utils import util0, pkg0  # noqa\n"
+                # a path-based import - not handled by root_from_replace
+                "from ansible.module_utils.basic import AnsibleModule\n",
+                "utf-8",
+            )
+            expected = bytes(
+                f"{coll_pkg} import util0\n"
+                f"{coll_pkg} import util0  # noqa:E501\n"
+                f"{coll_pkg} import util0 as u\n"
+                "from ansible.module_utils import basic\n"
+                "from ansible.module_utils import notarole\n"
+                f"{shared_pkg} import pkg0\n"
+                f"{shared_pkg} import pkg0 as p\n"
+                f"{coll_pkg} import util0\n"
+                "from ansible.module_utils import basic\n"
+                "from ansible.module_utils import basic\n"
+                f"{coll_pkg} import util0\n"
+                "from ansible.module_utils import basic\n"
+                f"{coll_pkg} import util1, util0\n"
+                f"{coll_pkg} import util0\n"
+                f"{shared_pkg} import pkg0\n"
+                f"{shared_pkg} import pkg0\n"
+                "from ansible.module_utils import basic\n"
+                "from ansible.module_utils import basic\n"
+                f"{shared_pkg} import pkg0\n"
+                f"{coll_pkg} import util0\n"
+                f"{shared_pkg} import pkg0\n"
+                "from ansible.module_utils import basic\n"
+                f"{coll_pkg} import util0 as u\n"
+                "from ansible.module_utils import basic as b\n"
+                f"{shared_pkg} import pkg0 as p\n"
+                "from ansible.module_utils import basic as b\n"
+                "from ansible.module_utils import basic as x\n"
+                f"{coll_pkg} import util0 as x\n"
+                f"{shared_pkg} import pkg0 as x\n"
+                f"{coll_pkg} import util0 as x\n"
+                "from ansible.module_utils import basic\n"
+                f"{coll_pkg} import util0\n"
+                "from ansible.module_utils import notarole\n"
+                f"{coll_pkg} import util0\n"
+                "from ansible.module_utils import basic  # noqa\n"
+                f"{shared_pkg} import pkg0\n"
+                "from ansible.module_utils import basic  # noqa\n"
+                f"{coll_pkg} import util0, util1\n"
+                f"{coll_pkg} import util0\n"
+                "from ansible.module_utils import basic\n"
+                f"{coll_pkg} import (util0, util1)\n"
+                f"{shared_pkg} import pkg0\n"
+                "from ansible.module_utils import basic\n"
+                f"{coll_pkg} import util0 as u\n"
+                "from ansible.module_utils import basic  # noqa\n"
+                f"{coll_pkg} import (\n"
+                "    util0,\n"
+                "    util1,\n"
+                ")\n"
+                f"{coll_pkg} import (\n"
+                "    util0,\n"
+                "    # Note, not another import\n"
+                ")\n"
+                "from ansible.module_utils import basic\n"
+                f"{coll_pkg} import util0\n"
+                "from ansible.module_utils import basic\n"
+                f"{coll_pkg} import util0\n"
+                f"{coll_pkg} import util0, \\\n"
+                "    util1\n"
+                "def main():\n"
+                f"    {coll_pkg} import util0\n"
+                "    from ansible.module_utils import basic\n"
+                "def main():\n"
+                f"    {shared_pkg} import pkg0\n"
+                "    from ansible.module_utils import basic\n"
+                "def load(): "
+                f"{coll_pkg} import util0; "
+                f"{shared_pkg} import pkg0\n"
+                "if COND: "
+                f"{coll_pkg} import util0; "
+                f"{shared_pkg} import pkg0  # noqa\n"
+                "from ansible.module_utils.basic import AnsibleModule\n",
+                "utf-8",
+            )
+            config["namespace"] = namespace
+            config["collection"] = collection_name
+            config["role"] = rolename
+            config["src_path"] = role_path
+            config["dest_path"] = dest_base_dir
+            config["module_utils_dir"] = dest_module_dir_core
+            config["module_utils"] = gather_module_utils_parts(dest_module_dir_core)
+            config["additional_rewrites"] = []
+            output = ROOT_FROM_RE.sub(root_from_replace, input)
+            self.assertEqual(output, expected)
+            # The production FROM_RE does not match the root-level
+            # imports at all: it requires a module path after
+            # ansible.module_utils, so that the root-level imports are
+            # handled by root_from_replace alone, which resolves each
+            # name of the complete import list against the module_utils
+            # of the role being converted.  Otherwise from_replace,
+            # which matches the names against the module_utils of the
+            # whole converted tree, could redirect a name of a
+            # root-level import list which resolves to an external
+            # ansible utility, like basic or pkg0 here, to the
+            # collection module_utils
+            line = b"from ansible.module_utils import util0, basic"
+            self.assertIsNone(FROM_RE.search(line))
+            line = b"from ansible.module_utils import basic"
+            self.assertIsNone(FROM_RE.search(line))
+            line = b"from ansible.module_utils import pkg0"
+            self.assertIsNone(FROM_RE.search(line))
+            # the dotted imports keep matching
+            line = b"from ansible.module_utils.util0 import test0"
+            match = FROM_RE.search(line)
+            self.assertIsNotNone(match)
+            self.assertEqual(match.group(3), b"util0")
+            self.assertEqual(match.group(5), b"test0")
 
     def test_add_rolename(self):
         input = "README.md"

@@ -55,6 +55,7 @@ lsr_role2collection.py [-h] [--namespace NAMESPACE] [--collection COLLECTION]
                        [--subrole-prefix SUBROLE_PREFIX] [--readme README]
                        [--extra-mapping EXTRA_MAPPING] [--meta-runtime META_RUNTIME]
                        [--extra-script EXTRA_SCRIPT]
+                       [--duplicate-plugins PLUGIN]
 
 ```
 
@@ -118,6 +119,14 @@ lsr_role2collection.py [-h] [--namespace NAMESPACE] [--collection COLLECTION]
                      the role root directory, and runs it.  The arguments such as dest dir,
                      namespace, etc. are passed in via environment variables.  See the code for
                      the list of environment variables available.
+--duplicate-plugins PLUGIN
+                     File name of a plugin, e.g. sr_fingerprint.py, which several roles of
+                     the collection ship, and which is a duplicate that is expected and ok:
+                     the first conversion of the collection copies it, and the conversions
+                     of the other roles skip their copy of it, instead of reporting a
+                     collision; may be specified multiple times; default to
+                     sr_fingerprint.py and ini_file_python_36.py, and to the file names in
+                     the comma delimited list COLLECTION_DUPLICATE_PLUGINS
 ```
 
 ### environment variables
@@ -132,7 +141,10 @@ Each option has corresponding environment variable to set.
   --new-role NEW_ROLE              COLLECTION_NEW_ROLE
   --replace-dot REPLACE_DOT        COLLECTION_REPLACE_DOT
   --subrole-prefix SUBROLE_PREFIX  COLLECTION_SUBROLE_PREFIX
+  --duplicate-plugins PLUGIN       COLLECTION_DUPLICATE_PLUGINS
 ```
+`COLLECTION_DUPLICATE_PLUGINS` is a comma delimited list of plugin file names,
+which adds to the allowed duplicate plugins, as `--duplicate-plugins` does.
 The default logging level is ERROR.
 To increase the level to INFO, set `LSR_INFO` to `true`.
 To increase the level to DEBUG, set `LSR_DEBUG` to `true`.
@@ -205,6 +217,36 @@ python lsr_role2collection.py --role myrole \
                               --src-path /path/to/role_group \
                               --dest-path /path/to/collections \
                               --tests-dest-path /path/to/test_dir
+```
+
+## Example 5
+Convert a role myrole which ships a plugin file, e.g. `library/my_util.py`,
+which is also shipped by another role already converted into the same
+collection: without `--duplicate-plugins`, a plugin with the same name but a
+different content is a collision, and the conversion fails; with
+`--duplicate-plugins`, the duplicate is expected and ok - the first conversion
+of the collection copies the plugin, and the conversions of the other roles
+skip their copy of it.  The system roles plugins `sr_fingerprint.py` and
+`ini_file_python_36.py` are allowed duplicates by default; the option marks an
+additional plugin file as an allowed duplicate, and may be specified multiple
+times.
+
+```
+python lsr_role2collection.py --role myrole \
+                              --src-path /path/to/role_group \
+                              --dest-path /path/to/collections \
+                              --duplicate-plugins my_util.py
+```
+
+The `COLLECTION_DUPLICATE_PLUGINS` environment variable may be used instead - a
+comma delimited list of plugin file names, which adds to the allowed duplicate
+plugins, as the option does:
+
+```
+COLLECTION_DUPLICATE_PLUGINS=my_util.py,other_util.py \
+    python lsr_role2collection.py --role myrole \
+                                  --src-path /path/to/role_group \
+                                  --dest-path /path/to/collections
 ```
 
 # release_collection.py

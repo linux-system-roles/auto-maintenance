@@ -27,6 +27,7 @@ from lsr_role2collection import (
     import_replace,
     from_replace,
     _rewrite_root_from_imports,
+    _write_plugin_bytes,
     gather_module_utils_parts,
     add_rolename,
     config,
@@ -1465,6 +1466,134 @@ class LSRRole2Collection(unittest.TestCase):
                     self.assertIn("Skipping plugin", result.stderr)
                     self.assertEqual(plugin_state_owner(collections), "metrics")
 
+    def test_duplicate_plugins_external_link(self):
+        """The duplicate plugin allowance matches the name of the plugin
+        which the role SHIPS - the name of its library entry - not the
+        name of the file which implements it, when the plugin is a link
+        to a file outside the plugin directories of the roles of the
+        conversion - e.g. a module of a sub-role linked to the plugins
+        directory of its repository, as ansible-pcp links pcp_push.py -
+        see _resolved_plugin_link: the copy follows the link, while the
+        shipped name and the reports keep naming the plugin of the
+        role.  Both checks of the allowance are covered: the skip of an
+        allowed duplicate of a plugin which another role of the
+        conversion already copied, and the replacement of the missing
+        file of a role of another conversion of the collection with the
+        real file the link points at."""
+        script = Path(__file__).resolve().parents[2] / "lsr_role2collection.py"
+
+        def convert(role, src, dest, duplicates=()):
+            cmd = [
+                sys.executable,
+                str(script),
+                "--role",
+                role,
+                "--new-role",
+                role,
+                "--src-path",
+                str(src),
+                "--dest-path",
+                str(dest),
+                "--namespace",
+                namespace,
+                "--collection",
+                collection_name,
+                "--subrole-prefix",
+                "",
+            ]
+            for name in duplicates:
+                cmd += ["--duplicate-plugins", name]
+            env = dict(os.environ, LSR_INFO="true")
+            env.pop("COLLECTION_DUPLICATE_PLUGINS", None)
+            return subprocess.run(cmd, capture_output=True, text=True, env=env)
+
+        def make_role(top, name, module_text):
+            role = top / "src" / "linux-system-roles" / name
+            (role / "tasks").mkdir(parents=True)
+            (role / "tasks" / "main.yml").write_text("- mod:\n")
+            (role / "library").mkdir(parents=True)
+            # the plugin is a link to a file outside the plugin
+            # directories of the roles of the conversion, whose name
+            # differs from the name of the shipped plugin
+            impl = role / "vendor" / "impls" / "mod_impl.py"
+            impl.parent.mkdir(parents=True)
+            impl.write_text(module_text)
+            (role / "library" / "mod.py").symlink_to("../vendor/impls/mod_impl.py")
+            return role
+
+        def plugin_dest(top):
+            return (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+                / "plugins"
+                / "modules"
+                / "mod.py"
+            )
+
+        def state_owner(collections):
+            state = json.loads(
+                (collections / ".lsr_role2collection_state.json").read_text()
+            )
+            return state[prefix]["plugins"]["plugins/modules/mod.py"]["owner"]
+
+        with self.subTest(
+            "sub-role duplicate"
+        ), tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            collections = top / "collections"
+            kdump = top / "src" / "linux-system-roles" / "kdump"
+            (kdump / "tasks").mkdir(parents=True)
+            (kdump / "tasks" / "main.yml").write_text("- mod:\n")
+            (kdump / "library").mkdir(parents=True)
+            (kdump / "library" / "mod.py").write_text("VALUE = 1\n")
+            sub = kdump / "roles" / "subkdump"
+            (sub / "tasks").mkdir(parents=True)
+            (sub / "tasks" / "main.yml").write_text("- debug: {}\n")
+            (sub / "library").mkdir(parents=True)
+            impl = sub / "vendor" / "impls" / "mod_impl.py"
+            impl.parent.mkdir(parents=True)
+            impl.write_text("VALUE = 2\n")
+            (sub / "library" / "mod.py").symlink_to("../vendor/impls/mod_impl.py")
+            result = convert("kdump", kdump, collections, ["mod.py"])
+            # the allowed duplicate is skipped, not reported as a
+            # collision, and the copy of the main role is kept
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("must be renamed", result.stderr)
+            self.assertIn("Skipping plugin", result.stderr)
+            # the skip is reported with the shipped plugin - the link
+            # of the sub-role - not with the file which implements it
+            self.assertIn(os.path.join("library", "mod.py"), result.stderr)
+            self.assertNotIn("mod_impl.py", result.stderr)
+            self.assertEqual(plugin_dest(top).read_text(), "VALUE = 1\n")
+            self.assertEqual(state_owner(collections), "kdump")
+
+        with self.subTest("missing file"), tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            collections = top / "collections"
+            metrics = top / "src" / "linux-system-roles" / "metrics"
+            (metrics / "tasks").mkdir(parents=True)
+            (metrics / "tasks" / "main.yml").write_text("- mod:\n")
+            (metrics / "library").mkdir(parents=True)
+            (metrics / "library" / "mod.py").write_text("VALUE = 1\n")
+            result = convert("metrics", metrics, collections)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # the plugin file of the earlier role is missing from the
+            # collection, while its ownership record stays in the state
+            plugin_dest(top).unlink()
+            other = make_role(top, "other", "VALUE = 2\n")
+            result = convert("other", other, collections, ["mod.py"])
+            # the allowed duplicate replaces the missing file - with
+            # the real file the link points at, not with the link -
+            # and takes the record over
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("must be renamed", result.stderr)
+            self.assertFalse(plugin_dest(top).is_symlink())
+            self.assertEqual(plugin_dest(top).read_text(), "VALUE = 2\n")
+            self.assertEqual(state_owner(collections), "other")
+
     def test_builtin_task_names_collection_wide(self):
         """A task of a role of the collection without an explicit
         collections keyword resolves its bare action names against the
@@ -2449,6 +2578,74 @@ class LSRRole2Collection(unittest.TestCase):
             )
             self.assertFalse(tasks.exists())
             self.assertIn("from ansible.module_utils import helper", target.read_text())
+
+    def test_plugin_link_outside_source_roots(self):
+        """A plugin of a sub-role which is a link to a file outside the
+        plugin directories of the roles of the conversion - e.g. a module
+        of the pcp role linked to the plugins directory of its
+        repository, which holds the collection layout of the upstream
+        repository the role is vendored from, as ansible-pcp does - is
+        copied as the real file the link points at: a symlink at the
+        destination would point outside the collection, or dangle after
+        the conversion, and ansible-test rejects a symlink in the
+        plugins directory of a collection - see _resolved_plugin_link.
+        The real file is processed like any other plugin of the role -
+        its imports are rewritten for the module_utils of the role - and
+        it runs with the collection on the import path."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            main, subrole = self.create_plugin_test_tree(top)
+            (main / "tasks").mkdir()
+            (main / "tasks" / "main.yml").write_text("[]\n")
+            (subrole / "tasks").mkdir()
+            (subrole / "tasks" / "main.yml").write_text("[]\n")
+            (subrole / "module_utils" / "helper.py").write_text("VALUE = 'pcp'\n")
+            # the plugins directory of the repository of the sub-role -
+            # not one of the legacy plugin directories of the roles, so
+            # the target of the link is outside the source plugin roots
+            repo = main / "vendor" / "performancecopilot" / "ansible-pcp"
+            (repo / "plugins" / "modules").mkdir(parents=True)
+            (repo / "plugins" / "modules" / "pcp_push.py").write_text(
+                "from ansible.module_utils import helper\n"
+                "from ansible.module_utils.basic import AnsibleModule\n"
+                "\n"
+                "assert helper.VALUE == 'pcp'\n"
+                "assert AnsibleModule is not None\n"
+            )
+            # the module of the sub-role is a link to the plugins
+            # directory of its repository
+            (subrole / "library" / "pcp_push.py").unlink()
+            (subrole / "library" / "pcp_push.py").symlink_to(
+                "../../../vendor/performancecopilot/ansible-pcp/"
+                "plugins/modules/pcp_push.py"
+            )
+            collections = self.convert_plugin_test_role(top, main)
+            plugins = (
+                collections
+                / "ansible_collections"
+                / namespace
+                / collection_name
+                / "plugins"
+            )
+            push = plugins / "modules" / "pcp_push.py"
+            # the link is copied as the real file it points at
+            self.assertFalse(push.is_symlink())
+            self.assertTrue(push.is_file())
+            # the collection holds no symlink in its plugins directory
+            for dirpath, dirnames, filenames in os.walk(plugins):
+                for name in dirnames + filenames:
+                    self.assertFalse((Path(dirpath) / name).is_symlink(), name)
+            # the imports of the real file are rewritten for the
+            # module_utils of the sub-role
+            self.assertIn(
+                f"from ansible_collections.{namespace}.{collection_name}"
+                ".plugins.module_utils.pcp import helper",
+                push.read_text(),
+            )
+            # the materialized module runs with the collection on the
+            # import path
+            result = run_plugin(push, collections)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_task_cb_action_keys_only(self):
         """The FQCN qualification of the task action keys does not rename
@@ -6232,10 +6429,14 @@ class LSRRole2Collection(unittest.TestCase):
             )
 
     def test_rewrite_plugin_imports_external_symlink(self):
-        """Rewriting a plugin which is a symlink to a file outside the
-        collection does not modify the file the link points to: the link
-        is replaced with a regular file holding the rewritten content.
-        A symlink whose target is inside the collection is written
+        """A plugin of the role which is a link to a file outside the
+        plugin directories of the roles of the conversion - e.g. a
+        filter plugin linked to a file outside the role - is copied as
+        the real file it points at, so that the collection holds no
+        link which points outside it - see _resolved_plugin_link: the
+        import rewriting processes it like any other plugin of the
+        role, and the file the link points to is not modified.  A
+        symlink whose target is inside the collection is written
         through, and the link and its target stay together."""
         with tempfile.TemporaryDirectory() as tmpdir:
             top = Path(tmpdir)
@@ -6272,23 +6473,21 @@ class LSRRole2Collection(unittest.TestCase):
             plugin_files = convert_role_plugins(
                 role_path, dest_base_dir, "metrics", copied_plugins
             )
+            # the link is copied as the real file it points at, with
+            # its original content
+            myfilter = dest_base_dir / "plugins" / "filter" / "myfilter.py"
+            self.assertFalse(myfilter.is_symlink())
+            self.assertEqual(
+                myfilter.read_text(), "import ansible.module_utils.mainutil\n"
+            )
             config["module_utils"] = gather_module_utils_parts(module_utils_dir)
             config["additional_rewrites"] = []
-            with self.assertLogs(level="WARNING") as cm:
-                rewrite_plugin_imports(
-                    plugin_files,
-                    role_path,
-                    "metrics",
-                    shared_content,
-                    plugin_roles,
-                )
-            # the external symlink is reported
-            self.assertTrue(
-                any(
-                    "points outside the collection" in msg and "myfilter.py" in msg
-                    for msg in cm.output
-                ),
-                cm.output,
+            rewrite_plugin_imports(
+                plugin_files,
+                role_path,
+                "metrics",
+                shared_content,
+                plugin_roles,
             )
             # the file the link points to is not modified
             self.assertEqual(
@@ -6296,8 +6495,6 @@ class LSRRole2Collection(unittest.TestCase):
             )
             # the plugin in the collection is a regular file with the
             # rewritten content
-            myfilter = dest_base_dir / "plugins" / "filter" / "myfilter.py"
-            self.assertFalse(myfilter.is_symlink())
             self.assertEqual(
                 myfilter.read_text(),
                 "import ansible_collections.{0}.{1}.plugins.module_utils."
@@ -6317,6 +6514,68 @@ class LSRRole2Collection(unittest.TestCase):
                 aaa_link.read_text(),
                 (module_utils_dir / "metrics" / "util0.py").read_text(),
             )
+
+    def test_write_plugin_bytes_external_symlink(self):
+        """A plugin file of the collection which is a symlink whose
+        target is outside the collection - e.g. one left over from a
+        previous conversion of the collection, which points into the
+        source checkout, from before the copy of the plugins began to
+        copy a plugin link whose target is outside the plugin
+        directories of the roles as the real file it points at - see
+        _resolved_plugin_link - is not written through: that would
+        modify the file it points to, outside the collection.  The link
+        is replaced with a regular file holding the written content,
+        and the file it pointed to is left untouched.  A symlink whose
+        target is inside the collection is written through, and the
+        link and its target stay together."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            top = Path(tmpdir)
+            dest_base_dir = (
+                top
+                / "collections"
+                / "ansible_collections"
+                / namespace
+                / collection_name
+            )
+            # a file outside the collection, and a plugin file of the
+            # collection which is a link to it
+            external = top / "shared" / "external.py"
+            external.parent.mkdir()
+            external.write_text("EXTERNAL\n")
+            plugins = dest_base_dir / "plugins" / "filter"
+            plugins.mkdir(parents=True)
+            outside = plugins / "outside.py"
+            outside.symlink_to(external)
+            # a plugin file of the collection which is a link to
+            # another plugin file of the collection
+            inside_target = plugins / "inside_target.py"
+            inside_target.write_text("OLD\n")
+            inside = plugins / "inside.py"
+            inside.symlink_to("inside_target.py")
+            config["namespace"] = namespace
+            config["collection"] = collection_name
+            config["dest_path"] = dest_base_dir
+            with self.assertLogs(level="WARNING") as cm:
+                _write_plugin_bytes(outside, b"NEW\n")
+                _write_plugin_bytes(inside, b"NEW\n")
+            # the link which points outside the collection is reported
+            self.assertTrue(
+                any(
+                    "points outside the collection" in msg and "outside.py" in msg
+                    for msg in cm.output
+                ),
+                cm.output,
+            )
+            # it is replaced with a regular file holding the written
+            # content, and the file it pointed to is left untouched
+            self.assertFalse(outside.is_symlink())
+            self.assertEqual(outside.read_text(), "NEW\n")
+            self.assertEqual(external.read_text(), "EXTERNAL\n")
+            # the link which points inside the collection is written
+            # through - the link and its target stay together
+            self.assertTrue(inside.is_symlink())
+            self.assertEqual(inside.read_text(), "NEW\n")
+            self.assertEqual(inside_target.read_text(), "NEW\n")
 
     def create_test_tree(self, top, template, params, ext, is_vertical=True):
         path = top

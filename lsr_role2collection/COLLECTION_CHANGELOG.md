@@ -1,6 +1,13 @@
 Changelog
 =========
 
+[2.7.1] - 2026-12-08
+---------------------
+
+### Bug Fixes
+
+- aide - fix: fetch the database only after init, accept differences on update (#136)
+
 [2.7.0] - 2026-11-24
 ---------------------
 

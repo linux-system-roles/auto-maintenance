@@ -1793,6 +1793,30 @@ def _relocated_link_target(src_link, dest_link, relocate):
     return os.path.relpath(target_dest, dest_link.parent)
 
 
+def _resolved_plugin_link(src_link):
+    """Return the regular file which the plugin symlink src_link points
+    at, or None when the link points at no regular file - it dangles,
+    it loops, or it points at a directory, which cannot be read as a
+    file - see _copy_plugin_file.
+    A plugin of a role may be a link to a file outside the plugin
+    directories of the roles of the conversion - e.g. a module of a
+    sub-role linked to the plugins directory of its repository, which
+    holds the collection layout of the upstream repository the role is
+    vendored from: the collection must hold the real file the link
+    points at, not a link which points outside the collection, and
+    which ansible-test rejects in the plugins directory of a
+    collection - so the copy of the plugin follows the link - see
+    _copy_plugin_file."""
+    try:
+        target = src_link.resolve(strict=True)
+    except (OSError, RuntimeError):
+        # a link which dangles, or which loops
+        return None
+    if target.is_file():
+        return target
+    return None
+
+
 def _copy_plugin_file(
     src, dest, copied_plugins, src_role, relocate, collisions, duplicate_plugins=None
 ):
@@ -1830,6 +1854,16 @@ def _copy_plugin_file(
     which points into the source checkout, is relocated too - the import
     rewriting does not necessarily replace it, as it writes a plugin
     file only when its content changes - see _write_plugin_bytes.
+    A symlink whose target is outside the source plugin roots - e.g. a
+    module of a sub-role linked to the plugins directory of its
+    repository, which is not one of the legacy plugin directories of
+    the roles - is copied as the real file it points at, so that the
+    collection holds no link which points outside it, which ansible-test
+    rejects in the plugins directory of a collection - see
+    _resolved_plugin_link: the name of the shipped plugin stays the
+    name of the link, so the duplicate plugin allowance still matches
+    it - see --duplicate-plugins - and the reports name the plugin of
+    the role, not the file which implements it.
     The copy reads no plugin file - a plugin which is a symlink to a
     directory cannot be read as a file: the original content of the
     plugins shared by several roles is recorded by the import rewriting,
@@ -1857,6 +1891,14 @@ def _copy_plugin_file(
     # source checkout - is not accepted, but proceeds through the
     # relocation below, so that the collection does not hold a link into
     # the source checkout
+    # the file which the copy reads and copies - src itself, or, for a
+    # link whose target is outside the plugin directories of the roles
+    # of the conversion, the real file it points at - see below: the
+    # name of the shipped plugin stays the name of the link, so the
+    # duplicate plugin allowance still matches it - see
+    # --duplicate-plugins - and the reports name the plugin of the
+    # role, not the file which implements it
+    copy_src = src
     relocated_target = None
     if src.is_symlink() and relocate:
         # a link to a plugin of another role of the conversion - a
@@ -1891,6 +1933,17 @@ def _copy_plugin_file(
                 )
                 return False
         relocated_target = _relocated_link_target(src, dest, relocate)
+        if relocated_target is None:
+            # the target of the link is outside the plugin directories
+            # of the roles of the conversion - e.g. a module of a
+            # sub-role linked to the plugins directory of its
+            # repository, which is not one of the legacy plugin
+            # directories of the roles: the collection holds the real
+            # file the link points at, not the link - see
+            # _resolved_plugin_link
+            resolved_src = _resolved_plugin_link(src)
+            if resolved_src is not None:
+                copy_src = resolved_src
     if dest.exists() or dest.is_symlink():
         if (
             duplicate_plugins
@@ -1934,13 +1987,13 @@ def _copy_plugin_file(
                 # same, the import rewriting compares the outputs, and
                 # it rejects the plugin when they differ - see
                 # rewrite_plugin_imports
-                source_hash = _plugin_source_hash(src)
+                source_hash = _plugin_source_hash(copy_src)
                 same_plugin = source_hash is not None and source_hash == recorded_source
             else:
                 # no relocated target - an ordinary plugin file or a symlink
                 # copied as is: the already present dest matches when it is
                 # the same file, or a regular file with the same content
-                same_plugin = _plugin_files_same(src, dest)
+                same_plugin = _plugin_files_same(copy_src, dest)
         if same_plugin:
             # the original content of the shared plugin is not recorded
             # here - the copy reads no plugin file, which would fail
@@ -1995,11 +2048,11 @@ def _copy_plugin_file(
             if relocated_target is not None:
                 dest.symlink_to(relocated_target)
             else:
-                copy2(src, dest, follow_symlinks=False)
+                copy2(copy_src, dest, follow_symlinks=False)
             copied_plugins[dest] = src_role
             return True
         recorded_source = _recorded_plugin_source(dest)
-        source_hash = _plugin_source_hash(src)
+        source_hash = _plugin_source_hash(copy_src)
         if (
             recorded_source is not None
             and source_hash is not None
@@ -2021,7 +2074,7 @@ def _copy_plugin_file(
             if relocated_target is not None:
                 dest.symlink_to(relocated_target)
             else:
-                copy2(src, dest, follow_symlinks=False)
+                copy2(copy_src, dest, follow_symlinks=False)
             copied_plugins.setdefault(dest, src_role)
             return True
         # a plugin conflict - reported at the error level, so that it
@@ -2043,7 +2096,7 @@ def _copy_plugin_file(
         dest.symlink_to(relocated_target)
         copied_plugins[dest] = src_role
         return True
-    copy2(src, dest, follow_symlinks=False)
+    copy2(copy_src, dest, follow_symlinks=False)
     copied_plugins[dest] = src_role
     return True
 
@@ -2280,15 +2333,18 @@ def _plugin_file_key(path):
 
 def _write_plugin_bytes(full_path, new_text):
     """Write new_text to the plugin file full_path.  full_path may be a
-    symlink whose target is outside the destination collection - e.g. a
-    symlink to a file outside the role, copied as is because its target
-    is not inside the module_utils dir of the role - see
-    _copy_plugin_file: writing through such a link would modify the file
-    it points to, outside the collection.  The link is replaced with a
-    regular file holding the rewritten content, so that the collection
-    is self-contained, and the file the link pointed to is left
-    untouched.  A symlink whose target is inside the collection is
-    written through, so that the link and its target stay together - see
+    symlink whose target is outside the destination collection - e.g.
+    one left over from a previous conversion of the collection, which
+    points into the source checkout - see _copy_plugin_file; the copy
+    holds no such link of its own, a plugin link whose target is
+    outside the plugin directories of the roles of the conversion is
+    copied as the real file it points at - see _resolved_plugin_link:
+    writing through such a link would modify the file it points to,
+    outside the collection.  The link is replaced with a regular file
+    holding the rewritten content, so that the collection is
+    self-contained, and the file the link pointed to is left untouched.
+    A symlink whose target is inside the collection is written through,
+    so that the link and its target stay together - see
     _relocated_link_target."""
     if full_path.is_symlink() and _realpath_in_collection(full_path) is None:
         # the target of the link is outside the collection - do not

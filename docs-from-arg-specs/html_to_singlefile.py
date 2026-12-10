@@ -98,25 +98,37 @@ def substitute_fa_glyphs(css_text):
     """Replace mapped FontAwesome glyphs in CSS `content:` values.
 
     Used when the icon font is not inlined: the PUA codepoints in
-    `content:"..."` values would otherwise render as hexboxes. Handles both
-    the raw PUA character (as emitted by some stylesheets) and the CSS
-    hex-escape form (e.g. `content:"\\f0c1"`), in single- or double-quoted
-    values. Unmapped glyphs are left untouched.
+    `content:` values would otherwise render as hexboxes. Handles the raw
+    PUA character (as emitted by some stylesheets) and the CSS hex-escape
+    form (e.g. `content:"\\f0c1"`, also padded: `\\00f0c1`), in single- or
+    double-quoted values, with the other quote character allowed inside.
+    Unmapped glyph escapes are left untouched.
     """
+    # A CSS string: the value may contain the other quote character and
+    # backslash-escaped characters.
+    content_string_re = re.compile(
+        r"""(content\s*:\s*)(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')"""
+    )
+    # A CSS escape: a backslash, 1-6 hex digits, and an optional terminator.
+    # The (?<!\\) lookbehind keeps an escaped backslash (\\) from turning the
+    # following text into a phantom escape. The optional single whitespace is
+    # part of the escape, not content; \r\n counts as one terminator.
+    escape_re = re.compile(r"(?<!\\)\\([0-9a-fA-F]{1,6})(?:\r\n|[ \t\n\f\r])?")
+
+    def repl_escape(m):
+        repl = FA_GLYPH_SUBSTITUTES.get(int(m.group(1), 16))
+        # Unmapped codepoints keep the original escape, terminator included.
+        return m.group(0) if repl is None else repl
 
     def repl_content(m):
-        quote = m.group(2)
-        value = m.group(3)
+        quote = '"' if m.group(2) is not None else "'"
+        value = m.group(2) if m.group(2) is not None else m.group(3)
         for cp, repl in FA_GLYPH_SUBSTITUTES.items():
             value = value.replace(chr(cp), repl)
-            # In a CSS hex escape, one whitespace following the digits is the
-            # escape terminator, not content; consume it along with the escape.
-            value = re.sub(
-                r"\\%x(?![0-9a-fA-F]) ?" % cp, repl, value, flags=re.IGNORECASE
-            )
+        value = escape_re.sub(repl_escape, value)
         return f"{m.group(1)}{quote}{value}{quote}"
 
-    return re.sub(r"""(content\s*:\s*)("|')([^"']*)\2""", repl_content, css_text)
+    return content_string_re.sub(repl_content, css_text)
 
 
 def substitute_fa_glyphs_in_styles(html):
@@ -144,14 +156,12 @@ def substitute_fa_glyphs_in_text(html):
 
     The replacement runs only on text between tags, which includes <style>
     block contents; attribute values are untouched -- a PUA character in a
-    URL such as an href must not be rewritten -- and <script> bodies are
-    stashed so their contents are preserved as-is.
+    URL such as an href must not be rewritten. <script> bodies are skipped:
+    re.split with a capturing group alternates between non-script spans
+    (even indices, processed) and script elements (odd indices, kept
+    verbatim), so their contents are preserved and no placeholder that
+    could collide with document text is needed.
     """
-    scripts = []
-
-    def stash_scripts(m):
-        scripts.append(m.group(0))
-        return f"SCRIPD{len(scripts) - 1}SCRIPD"
 
     def repl_text(m):
         text = m.group(1)
@@ -159,9 +169,10 @@ def substitute_fa_glyphs_in_text(html):
             text = text.replace(chr(cp), repl)
         return ">" + text + "<"
 
-    html = re.sub(r"<script\b.*?</script>", stash_scripts, html, flags=re.S)
-    html = re.sub(r">([^<]+)<", repl_text, html)
-    return re.sub(r"SCRIPD(\d+)SCRIPD", lambda m: scripts[int(m.group(1))], html)
+    parts = re.split(r"(<script\b.*?</script>)", html, flags=re.S)
+    for i in range(0, len(parts), 2):
+        parts[i] = re.sub(r">([^<]+)<", repl_text, parts[i])
+    return "".join(parts)
 
 
 def read_bytes(base_dir, url):

@@ -66,12 +66,16 @@ KEEP_FONTS = {"fontawesome-webfont.woff2"}
 # Builtin replacements for FontAwesome icon glyphs, applied when the icon font
 # is not inlined (--drop-fonts): without the font, the font's private-use-area
 # codepoints render as "missing glyph" hexboxes (e.g. F0C1 on the "Permalink to
-# this option" anchor). Each mapped codepoint is replaced by a character that
-# system fonts already provide. Both raw PUA characters and CSS hex escapes
-# (e.g. "\f0c1") are handled. Extend this table if a new visible hexbox appears.
+# this option" anchor). Extend this table if a new visible hexbox appears.
+#
+# Contract: the input is a Sphinx/antsibull-rendered role page, where these
+# glyphs appear only as raw PUA characters (heading <a class="headerlink">
+# anchor texts and some CSS content values) or as lowercase "\f0xx" hex
+# escapes in double-quoted CSS content values. This is a targeted
+# post-processor for that generated input, not a general HTML/CSS parser.
 FA_GLYPH_SUBSTITUTES = {
-    0xF0C1: "\U0001f517",  # fa-link: the ansibleOptionLink permalink anchor
-    0xF08E: "\u2197",  # fa-external-link: the external-link marker
+    "\uf0c1": "\U0001f517",  # fa-link: the ansibleOptionLink/headerlink anchors
+    "\uf08e": "\u2197",  # fa-external-link: the external-link marker
 }
 
 
@@ -97,82 +101,39 @@ def is_trimmed_font(url, keep_fonts):
 def substitute_fa_glyphs(css_text):
     """Replace mapped FontAwesome glyphs in CSS `content:` values.
 
-    Used when the icon font is not inlined: the PUA codepoints in
-    `content:` values would otherwise render as hexboxes. Handles the raw
-    PUA character (as emitted by some stylesheets) and the CSS hex-escape
-    form (e.g. `content:"\\f0c1"`, also padded: `\\00f0c1`), in single- or
-    double-quoted values, with the other quote character allowed inside.
-    Unmapped glyph escapes are left untouched.
+    Handles the raw PUA character and the lowercase hex-escape form (e.g.
+    `content:"\\f08e"`; one trailing space is the escape terminator).
+    Unmapped glyphs are left untouched.
     """
-    # A CSS string: the value may contain the other quote character and
-    # backslash-escaped characters.
-    content_string_re = re.compile(
-        r"""(content\s*:\s*)(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')"""
-    )
-    # A CSS escape: a backslash, 1-6 hex digits, and an optional terminator.
-    # The (?<!\\) lookbehind keeps an escaped backslash (\\) from turning the
-    # following text into a phantom escape. The optional single whitespace is
-    # part of the escape, not content; \r\n counts as one terminator.
-    escape_re = re.compile(r"(?<!\\)\\([0-9a-fA-F]{1,6})(?:\r\n|[ \t\n\f\r])?")
-
-    def repl_escape(m):
-        repl = FA_GLYPH_SUBSTITUTES.get(int(m.group(1), 16))
-        # Unmapped codepoints keep the original escape, terminator included.
-        return m.group(0) if repl is None else repl
 
     def repl_content(m):
-        quote = '"' if m.group(2) is not None else "'"
-        value = m.group(2) if m.group(2) is not None else m.group(3)
-        for cp, repl in FA_GLYPH_SUBSTITUTES.items():
-            value = value.replace(chr(cp), repl)
-        value = escape_re.sub(repl_escape, value)
-        return f"{m.group(1)}{quote}{value}{quote}"
+        value = m.group(2)
+        for glyph, repl in FA_GLYPH_SUBSTITUTES.items():
+            value = value.replace(glyph, repl)
+            value = re.sub(
+                r"\\%x(?![0-9a-fA-F]) ?" % ord(glyph),
+                repl,
+                value,
+                flags=re.IGNORECASE,
+            )
+        return f'{m.group(1)}"{value}"'
 
-    return content_string_re.sub(repl_content, css_text)
-
-
-def substitute_fa_glyphs_in_styles(html):
-    """Apply the CSS `content:` glyph substitution to every <style> block.
-
-    Covers both the stylesheets inlined from <link> tags and any <style>
-    blocks the page already contained; escaped glyphs must be replaced
-    before the raw-character pass, which cannot see CSS hex escapes.
-    """
-
-    def repl_style(m):
-        return m.group(1) + substitute_fa_glyphs(m.group(2)) + m.group(3)
-
-    return re.sub(r"(<style\b[^>]*>)(.*?)(</style>)", repl_style, html, flags=re.S)
+    return re.sub(r'(content\s*:\s*)"([^"]*)"', repl_content, css_text)
 
 
 def substitute_fa_glyphs_in_text(html):
-    """Replace mapped raw FontAwesome glyphs in text nodes and CSS.
+    """Replace mapped raw FontAwesome glyphs in the document text.
 
-    Some stylesheets put the PUA glyph directly in the markup, not in a CSS
-    `content:` value: sphinx_antsibull_ext writes it into every heading's
-    <a class="headerlink"> anchor text ("Link to this heading"). Without the
-    icon font those render as hexboxes, so in --drop-fonts mode the mapped
-    codepoints are swapped for their builtin equivalents.
-
-    The replacement runs only on text between tags, which includes <style>
-    block contents; attribute values are untouched -- a PUA character in a
-    URL such as an href must not be rewritten. <script> bodies are skipped:
-    re.split with a capturing group alternates between non-script spans
-    (even indices, processed) and script elements (odd indices, kept
-    verbatim), so their contents are preserved and no placeholder that
-    could collide with document text is needed.
+    sphinx_antsibull_ext writes the PUA glyph directly into every heading's
+    <a class="headerlink"> anchor text ("Link to this heading"); without the
+    icon font those render as hexboxes, so the mapped raw characters are
+    swapped for their builtin equivalents. Per the contract above, these
+    codepoints do not occur inside attribute values or scripts in the
+    generated input.
     """
-
-    def repl_text(m):
-        text = m.group(1)
-        for cp, repl in FA_GLYPH_SUBSTITUTES.items():
-            text = text.replace(chr(cp), repl)
-        return ">" + text + "<"
-
-    parts = re.split(r"(<script\b.*?</script>)", html, flags=re.S)
-    for i in range(0, len(parts), 2):
-        parts[i] = re.sub(r">([^<]+)<", repl_text, parts[i])
-    return "".join(parts)
+    for glyph, repl in FA_GLYPH_SUBSTITUTES.items():
+        html = html.replace(glyph, repl)
+    return html
 
 
 def read_bytes(base_dir, url):
@@ -253,6 +214,8 @@ def main():
         except OSError:
             return tag
         css = inline_css(css, os.path.dirname(os.path.join(base, rel)), keep_fonts)
+        if drop_fonts:
+            css = substitute_fa_glyphs(css)
         return f"<style>\n{css}\n</style>"
 
     html = re.sub(r'<link\b[^>]*rel="stylesheet"[^>]*>', repl_link, html)
@@ -335,10 +298,7 @@ def main():
 
     if drop_fonts:
         # The icon font is not inlined in this mode; replace the mapped
-        # FontAwesome glyphs with builtin equivalents so they do not render
-        # as hexboxes: CSS hex escapes in every <style> block first, then the
-        # raw PUA characters in text nodes (anchor texts, inlined CSS).
-        html = substitute_fa_glyphs_in_styles(html)
+        # FontAwesome glyphs so they do not render as hexboxes.
         html = substitute_fa_glyphs_in_text(html)
 
     with open(out_path, "w", encoding="utf-8") as fh:

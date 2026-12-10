@@ -9,10 +9,12 @@ inherit the changes. Three fixups:
      "<namespace>.<collection>.<role> role -- ...". When ROLE_NAME is given, the
      leading FQCN token is replaced in both the <h1> heading and the <title>
      element, e.g. "bootloader role -- ...".
-  3. Rewrite the title separator. antsibull separates the role name from the
-     short description with two hyphens ("role -- ..."); with Sphinx smartquotes
-     disabled this is rendered literally, so it is replaced with a single dash
-     ("role - ...") in both the <h1> heading and the <title> element.
+  3. Rewrite the "--" separators. antsibull separates names from short
+     descriptions with two hyphens ("role -- ...", "Entry point `main` -- ...")
+     in the page title, the entry-point heading, and the TOC/breadcrumb text
+     that repeats them; with Sphinx smartquotes disabled these are rendered
+     literally, so they are replaced with a single dash, leaving anchor ids
+     and thus link targets unchanged.
 
 Targeted regex substitutions are used (not an HTML parser) so the rest of the
 document is left byte-for-byte unchanged -- matching html_to_singlefile.py, which
@@ -77,7 +79,7 @@ def rewrite_role_name(html, tag, role_name):
 
 
 # --- Title separator rewrite -------------------------------------------------
-def rewrite_title_separator(html, tag):
+def rewrite_role_separator(html, tag):
     """Replace the " -- " separator in the first <tag> element with " - ".
 
     The pattern anchors on the opening <tag ...> and matches up to the first
@@ -88,14 +90,51 @@ def rewrite_title_separator(html, tag):
     return pattern.sub(lambda match: f"{match.group(1)} - ", html, count=1)
 
 
+def rewrite_entry_point_separator(html):
+    """Replace the " -- " separator in the entry-point section and TOC text.
+
+    antsibull also titles the entry-point section "Entry point `main` -- ..."
+    and repeats the page and entry-point titles in the in-page TOC, the
+    sidebar, and the breadcrumb. Only display text is rewritten; anchor ids
+    keep their original slugs, so links keep resolving.
+    """
+
+    def repl(m):
+        return m.group(1).replace(" -- ", " - ")
+
+    # The entry-point <h2> heading.
+    html = re.sub(
+        r"(<h2>(?:(?!</h2>).)*Entry point(?:(?!</h2>).)*</h2>)",
+        repl,
+        html,
+        count=1,
+        flags=re.S,
+    )
+    # TOC and toc-backref anchors whose display text contains "Entry point".
+    html = re.sub(
+        r"(<a\b[^>]*>(?:(?!</a>).)*Entry point(?:(?!</a>).)*</a>)",
+        repl,
+        html,
+        flags=re.S,
+    )
+    # Hidden chrome repeating the page title: the sidebar's current item and
+    # the active breadcrumb entry.
+    html = re.sub(
+        r'(<li class="toctree-l1 current"><a\b[^>]*>[^<]+) -- ', r"\1 - ", html
+    )
+    html = re.sub(r'(<li class="breadcrumb-item active">[^<]+) -- ', r"\1 - ", html)
+    return html
+
+
 def fixup(html, role_name=None):
     """Strip the collection note and, if role_name is given, rewrite the title."""
     html = strip_collection_note(html)
     if role_name is not None:
         html = rewrite_role_name(html, "title", role_name)
         html = rewrite_role_name(html, "h1", role_name)
-    html = rewrite_title_separator(html, "title")
-    html = rewrite_title_separator(html, "h1")
+    html = rewrite_role_separator(html, "title")
+    html = rewrite_role_separator(html, "h1")
+    html = rewrite_entry_point_separator(html)
     return html
 
 

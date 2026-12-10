@@ -6,7 +6,11 @@ can be committed instead of the _static/ directory:
 
   - <link rel="stylesheet"> -> inlined <style> with @import and url() resolved to
     data: URIs. Fonts under a fonts/ dir are not inlined except KEEP_FONTS; they
-    (and any missing url() target) are neutralized to url(data:,).
+    (and any missing url() target) are neutralized to url(data:,). With
+    --drop-fonts, the mapped FontAwesome glyphs (FA_GLYPH_SUBSTITUTES) are
+    replaced with builtin equivalents, both in CSS content values and in
+    document text (e.g. heading <a class="headerlink"> anchors), so no
+    hexboxes remain.
   - <img src="_static/..."> and favicon links -> data: URIs.
   - <script src="_static/..."> is inlined, or dropped with --drop-scripts.
 
@@ -15,7 +19,9 @@ External (http/https/data) references are left untouched.
 Flags:
   --standalone    hide the docsite chrome (sidebar, breadcrumb, top bar, footer).
   --drop-scripts  drop <script> tags.
-  --drop-fonts    inline no local font (smaller file; loses the icon-font glyphs).
+  --drop-fonts    inline no local font (smaller file). FontAwesome glyphs mapped
+                  in FA_GLYPH_SUBSTITUTES are substituted with builtin
+                  equivalents; unmapped icon glyphs render as hexboxes.
 
 Usage: html_to_singlefile.py [--drop-scripts] [--standalone] [--drop-fonts] INPUT.html OUTPUT.html
 """
@@ -57,6 +63,21 @@ MIME = {
 # fall back to the system sans-serif.
 KEEP_FONTS = {"fontawesome-webfont.woff2"}
 
+# Builtin replacements for FontAwesome icon glyphs, applied when the icon font
+# is not inlined (--drop-fonts): without the font, the font's private-use-area
+# codepoints render as "missing glyph" hexboxes (e.g. F0C1 on the "Permalink to
+# this option" anchor). Extend this table if a new visible hexbox appears.
+#
+# Contract: the input is a Sphinx/antsibull-rendered role page, where these
+# glyphs appear only as raw PUA characters (heading <a class="headerlink">
+# anchor texts and some CSS content values) or as lowercase "\f0xx" hex
+# escapes in double-quoted CSS content values. This is a targeted
+# post-processor for that generated input, not a general HTML/CSS parser.
+FA_GLYPH_SUBSTITUTES = {
+    "\uf0c1": "\U0001f517",  # fa-link: the ansibleOptionLink/headerlink anchors
+    "\uf08e": "\u2197",  # fa-external-link: the external-link marker
+}
+
 
 def is_external(url):
     return url.strip().startswith(("http://", "https://", "//", "data:", "about:", "#"))
@@ -75,6 +96,44 @@ def is_trimmed_font(url, keep_fonts):
     rel = clean_relpath(url)
     parts = rel.replace("\\", "/").split("/")
     return "fonts" in parts[:-1] and os.path.basename(rel) not in keep_fonts
+
+
+def substitute_fa_glyphs(css_text):
+    """Replace mapped FontAwesome glyphs in CSS `content:` values.
+
+    Handles the raw PUA character and the lowercase hex-escape form (e.g.
+    `content:"\\f08e"`; one trailing space is the escape terminator).
+    Unmapped glyphs are left untouched.
+    """
+
+    def repl_content(m):
+        value = m.group(2)
+        for glyph, repl in FA_GLYPH_SUBSTITUTES.items():
+            value = value.replace(glyph, repl)
+            value = re.sub(
+                r"\\%x(?![0-9a-fA-F]) ?" % ord(glyph),
+                repl,
+                value,
+                flags=re.IGNORECASE,
+            )
+        return f'{m.group(1)}"{value}"'
+
+    return re.sub(r'(content\s*:\s*)"([^"]*)"', repl_content, css_text)
+
+
+def substitute_fa_glyphs_in_text(html):
+    """Replace mapped raw FontAwesome glyphs in the document text.
+
+    sphinx_antsibull_ext writes the PUA glyph directly into every heading's
+    <a class="headerlink"> anchor text ("Link to this heading"); without the
+    icon font those render as hexboxes, so the mapped raw characters are
+    swapped for their builtin equivalents. Per the contract above, these
+    codepoints do not occur inside attribute values or scripts in the
+    generated input.
+    """
+    for glyph, repl in FA_GLYPH_SUBSTITUTES.items():
+        html = html.replace(glyph, repl)
+    return html
 
 
 def read_bytes(base_dir, url):
@@ -155,6 +214,8 @@ def main():
         except OSError:
             return tag
         css = inline_css(css, os.path.dirname(os.path.join(base, rel)), keep_fonts)
+        if drop_fonts:
+            css = substitute_fa_glyphs(css)
         return f"<style>\n{css}\n</style>"
 
     html = re.sub(r'<link\b[^>]*rel="stylesheet"[^>]*>', repl_link, html)
@@ -234,6 +295,11 @@ def main():
             html,
         )
         html = html.replace("</head>", f"<style>{STANDALONE_CSS}</style>\n</head>", 1)
+
+    if drop_fonts:
+        # The icon font is not inlined in this mode; replace the mapped
+        # FontAwesome glyphs so they do not render as hexboxes.
+        html = substitute_fa_glyphs_in_text(html)
 
     with open(out_path, "w", encoding="utf-8") as fh:
         fh.write(html)

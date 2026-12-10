@@ -2,13 +2,17 @@
 """Clean up antsibull's rendered role HTML page in place.
 
 Run before README.html and README.md are generated from the page, so both
-inherit the changes. Two fixups:
+inherit the changes. Three fixups:
 
   1. Remove the "This role is part of the <collection>" note antsibull prepends.
   2. Optionally rewrite the title's role name. antsibull titles the page
      "<namespace>.<collection>.<role> role -- ...". When ROLE_NAME is given, the
      leading FQCN token is replaced in both the <h1> heading and the <title>
      element, e.g. "bootloader role -- ...".
+  3. Rewrite the title separator. antsibull separates the role name from the
+     short description with two hyphens ("role -- ..."); with Sphinx smartquotes
+     disabled this is rendered literally, so it is replaced with a single dash
+     ("role - ...") in both the <h1> heading and the <title> element.
 
 Targeted regex substitutions are used (not an HTML parser) so the rest of the
 document is left byte-for-byte unchanged -- matching html_to_singlefile.py, which
@@ -72,12 +76,26 @@ def rewrite_role_name(html, tag, role_name):
     )
 
 
+# --- Title separator rewrite -------------------------------------------------
+def rewrite_title_separator(html, tag):
+    """Replace the " -- " separator in the first <tag> element with " - ".
+
+    The pattern anchors on the opening <tag ...> and matches up to the first
+    " role" in its text, so only the page title/heading line is rewritten.
+    """
+
+    pattern = re.compile(r"(<" + re.escape(tag) + r"\b[^>]*>[^<]*? role) -- ")
+    return pattern.sub(lambda match: f"{match.group(1)} - ", html, count=1)
+
+
 def fixup(html, role_name=None):
     """Strip the collection note and, if role_name is given, rewrite the title."""
     html = strip_collection_note(html)
     if role_name is not None:
         html = rewrite_role_name(html, "title", role_name)
         html = rewrite_role_name(html, "h1", role_name)
+    html = rewrite_title_separator(html, "title")
+    html = rewrite_title_separator(html, "h1")
     return html
 
 

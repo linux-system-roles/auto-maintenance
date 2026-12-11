@@ -1,6 +1,17 @@
 Changelog
 =========
 
+[2.8.0] - 2026-12-11
+---------------------
+
+### New Features
+
+- sshd - feat: Introcduce new configuration options from OpenSSH 10.6 (#404)
+
+### Bug Fixes
+
+- sshd - fix: Fix grep redirection when checking pipefail (#406)
+
 [2.7.1] - 2026-12-08
 ---------------------
 

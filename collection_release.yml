@@ -1,5 +1,5 @@
 mainid:
-  ref: 2.8.0
+  ref: 2.9.0
   sourcenum: 0
 postfix:
   ref: 1.11.0
@@ -20,7 +20,7 @@ storage:
   ref: 1.23.1
   sourcenum: 6
 metrics:
-  ref: 1.18.1
+  ref: 1.19.0
   sourcenum: 7
 tlog:
   ref: 1.7.1

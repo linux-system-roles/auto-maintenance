@@ -48,13 +48,17 @@ Copy and adapt them rather than starting from scratch.
 | `attributes` | argument_specs.yml | Attributes table | see "Attributes" below |
 | `options` | argument_specs.yml | Parameters table | every role variable: `type`, `default`, `choices`, `description`, nested sub-`options` |
 | `examples` | argument_specs.yml | Examples | an `examples:` literal block of full plays (`name`, `hosts`, `vars`, `roles`) |
-| `notes` | **extra_specs.yml** | **Notes** | **only** low-level internals (why a variable is not declared, how a fact-dependent default resolves). Omit when there are none. |
+| `notes` | **extra_specs.yml** | **Notes** | **only** technical details about the role in general. Per-variable facts (default resolution, fact dependencies) and per-scenario procedures belong in the corresponding `options` descriptions, not here. Omit when there is nothing general to say. |
 | `return` | **extra_specs.yml** | **Return Variables** table | every variable the role sets: `type`, `elements` (for lists), `returned`, `sample`, and `contains` for dicts |
 
 Include a field only when it carries real content; omit empty sections rather than emitting filler.
 `short_description`, `description`, and `options` are effectively always present; the rest are optional.
 License has no field — it stays in `LICENSE`/`meta/main.yml` and is intentionally not a generated README section.
 Convert only `README.md`; for a sibling doc (e.g. `README-ostree.md`) fold its user-facing *support* facts into the Synopsis but leave its developer/build instructions — and the pointer to it — alone.
+
+**Comments in `examples:`.**
+Keep any explanatory `#` comment *inside* the play it describes — indented under that play's `- name:`/`hosts:` lines (place it right before `vars:`), never floating at the list indent above the `- name:`.
+A comment above the play reads as unattached to any play and is visually ambiguous about which play it annotates; a comment inside the play travels with it.
 
 **Source of truth for type/default.**
 The existing `argument_specs.yml` option tree and `defaults/main.yml` are authoritative — they drive runtime validation.
@@ -120,6 +124,8 @@ Never use `O()` for something not declared as an option — it becomes an unreso
 - **Large lists of undescribed values** (e.g. ~90 boolean `ethtool` features): point the parent `description` at the upstream tool and state they are all boolean toggles; do not describe each.
 - **ASCII only.**
   The pipeline keeps straight quotes and `--`; do not introduce en-dashes or curly quotes — the linters reject them.
+- **Section names are not code.**
+  A rendered section name (`Synopsis`, `Parameters`, `Notes`, `Return Variables`) referenced in prose is plain text, not an identifier; do not wrap it in `C()`/`V()` — that makes it a stray code span pointing at nothing.
 
 ## Build and verify
 
@@ -166,7 +172,7 @@ PY
 
 1. Read `README.md` in full and inventory it (sections; every variable's type/default/choices; every warning/requirement/caveat; every example; every backtick/link). This inventory is your no-loss checklist for step 6.
 2. Read `meta/argument_specs.yml` (the option tree) and `meta/main.yml` (author, `galaxy_tags` for platforms, license).
-3. Map content into the fields per the table: prose → `description`; variables → `options` (keep the existing `type`/`default` — see "Source of truth"); playbooks → `examples` (~8-10 representative plays, secrets → vault refs); authors/platforms/architectures → `author`/`attributes`; low-level internals → `notes` and returned variables → `return:`, both in `extra_specs.yml`.
+3. Map content into the fields per the table: prose → `description`; variables → `options` (keep the existing `type`/`default` — see "Source of truth"); playbooks → `examples` (~8-10 representative plays, secrets → vault refs); authors/platforms/architectures → `author`/`attributes`; general role-level technical details → `notes` and returned variables → `return:`, both in `extra_specs.yml`. Variable-specific or scenario-specific details go into the corresponding `options` descriptions instead of `notes`.
 4. Tighten the prose and convert all inline markup to `C`/`V`/`O`/`L`/`B`, watching the gotchas.
 5. Run `tox -e build-docs`, delete any `.README.html`, and run the full verification. Rebuild until clean.
 6. Reconcile the generated `README.md` against the step-1 inventory; anything missing is a conversion bug — fix the spec and rebuild.

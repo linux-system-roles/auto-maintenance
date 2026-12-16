@@ -1,6 +1,19 @@
 Changelog
 =========
 
+[2.10.0] - 2026-12-16
+---------------------
+
+### New Features
+
+- sshd - feat: Support additional ML-DSA host key types (#411)
+
+### Bug Fixes
+
+- ha_cluster - fix: Fix a race condition (#466)
+- ha_cluster - fix: creating clone resources with the latest pcs (#464)
+- sshd - fix: detect key type of ML-DSA host key files (#409)
+
 [2.9.0] - 2026-12-14
 ---------------------
 

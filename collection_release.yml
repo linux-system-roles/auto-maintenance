@@ -1,5 +1,5 @@
 mainid:
-  ref: 2.9.0
+  ref: 2.10.0
   sourcenum: 0
 postfix:
   ref: 1.11.0
@@ -20,7 +20,7 @@ storage:
   ref: 1.23.1
   sourcenum: 6
 metrics:
-  ref: 1.19.0
+  ref: 1.19.1
   sourcenum: 7
 tlog:
   ref: 1.7.1
@@ -45,14 +45,14 @@ crypto_policies:
   sourcenum: 14
 sshd:
   org: willshersystems
-  ref: v0.36.0
+  ref: v0.37.0
   repo: ansible-sshd
   sourcenum: 15
 ssh:
-  ref: 1.10.0
+  ref: 1.10.1
   sourcenum: 16
 ha_cluster:
-  ref: 1.33.0
+  ref: 1.33.1
   sourcenum: 17
 vpn:
   ref: 1.10.0
@@ -64,7 +64,7 @@ cockpit:
   ref: 1.11.0
   sourcenum: 20
 podman:
-  ref: 1.15.0
+  ref: 1.15.1
   sourcenum: 21
 ad_integration:
   ref: 1.10.1
@@ -85,7 +85,7 @@ keylime_server:
   ref: 1.5.0
   sourcenum: 27
 fapolicyd:
-  ref: 1.5.0
+  ref: 1.5.1
   sourcenum: 28
 bootloader:
   ref: 2.3.0

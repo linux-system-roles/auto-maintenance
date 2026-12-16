@@ -411,10 +411,17 @@ if [ "$skip" = false ]; then
         fi
         build_full_changelog CHANGELOG.md "$preview_changelog_file"
         cat --squeeze-blank "$preview_changelog_file" > CHANGELOG.md
-        gh api /repos/"$owner"/"$repo"/contents/latest/README.html?ref=docs -q .content | base64 --decode > .README.html
-        git add CHANGELOG.md .README.html
+        git add CHANGELOG.md
+        # Only regenerate .README.html if the role still tracks it. Roles that
+        # use the new docs format do not have a .README.html, so skip for them
+        commit_body="Update changelog for version $new_tag"
+        if [ -f .README.html ]; then
+            gh api /repos/"$owner"/"$repo"/contents/latest/README.html?ref=docs -q .content | base64 --decode > .README.html
+            git add .README.html
+            commit_body="Update changelog and .README.html for version $new_tag"
+        fi
         { echo "docs(changelog): version $new_tag [citest_skip]"; echo "";
-          echo "Update changelog and .README.html for version $new_tag"; } > .gitcommitmsg
+          echo "$commit_body"; } > .gitcommitmsg
         git commit -s -F .gitcommitmsg
         rm -f .gitcommitmsg "$changelog_entry_file" "$new_features_file" \
             "$bug_fixes_file" "$other_changes_file" "$pr_titles_file" \

@@ -1,5 +1,5 @@
 mainid:
-  ref: 2.10.0
+  ref: 3.0.0
   sourcenum: 0
 postfix:
   ref: 1.11.0
@@ -14,13 +14,13 @@ kdump:
   ref: 1.9.0
   sourcenum: 4
 network:
-  ref: 1.22.0
+  ref: 1.22.1
   sourcenum: 5
 storage:
   ref: 1.23.1
   sourcenum: 6
 metrics:
-  ref: 1.19.1
+  ref: 1.19.2
   sourcenum: 7
 tlog:
   ref: 1.7.1
@@ -67,7 +67,7 @@ podman:
   ref: 1.15.1
   sourcenum: 21
 ad_integration:
-  ref: 1.10.1
+  ref: 2.0.0
   sourcenum: 22
 rhc:
   ref: 1.10.1

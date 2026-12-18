@@ -1,6 +1,13 @@
 Changelog
 =========
 
+[3.0.0] - 2026-12-18
+---------------------
+
+### Bug Fixes
+
+- metrics - fix: wait for PCP maintenance services before restarting pmlogger/pmie (#405)
+
 [2.10.0] - 2026-12-16
 ---------------------
 
